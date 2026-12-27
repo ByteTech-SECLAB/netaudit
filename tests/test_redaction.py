@@ -128,3 +128,68 @@ def test_webconfig_rating_by_content():
     assert exq.webconfig_rating(rules_only)[0] == "NISKIE"
     assert exq.webconfig_rating(creds)[0] == "WYSOKIE"
     assert exq.webconfig_rating(mkey)[0] == "KRYTYCZNE"
+
+
+@pytest.mark.parametrize("cut", list(";,) }<"))
+def test_punctuation_does_not_expose_a_suffix(cut):
+    text = "DB_PASSWORD=first" + cut + "second\nDB_USER=app"
+    assert exq.redact(text) == "DB_PASSWORD=" + MASK + "\nDB_USER=app"
+
+
+def test_escaped_quotes_and_adjacent_values():
+    assert exq.redact('{"password":1234,"user":"app"}') == '{"password":' + MASK + ',"user":"app"}'
+    assert exq.redact(r'{"password": "begin\"end", "user": "app"}') == '{"password": "' + MASK + '", "user": "app"}'
+    assert exq.redact(r"pwd='begin\'end'") == "pwd='" + MASK + "'"
+
+
+@pytest.mark.parametrize("name", ["APP_KEY", "JWT_KEY", "ENCRYPTION_KEY", "DATABASE_URL", "REDIS_URL",
+                                  "MONGO_URI", "SENTRY_DSN", "SOMETHING_CUSTOM"])
+def test_other_settings_are_private(name):
+    assert "private-value" not in exq.redact(name + "=private-value")
+
+
+def test_git_remote_userinfo_is_redacted():
+    text = '[remote "origin"]\nurl = https://example:private-value@example.com/project'
+    assert "private-value" not in exq.redact(text)
+    assert "private-value" in exq.redact(text, False)
+
+
+@pytest.mark.parametrize("text", [
+    "-----BEGIN PRIVATE KEY-----\n" + "PRIVATE_DATA\n" * 20 + "-----END PRIVATE KEY-----",
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVATE_DATA",
+    '{"password":"' + "PRIVATE_DATA" * 100 + '"}',
+    '{"password":"PRIVATE_DATA',
+])
+def test_mask_before_truncating(text):
+    r = dict(body=text, data=text.encode(), ctype="text/plain", status=200)
+    assert "PRIVATE_DATA" not in exq.evidence("https://example.com/a", r)["snippet"]
+    assert "PRIVATE_DATA" in exq.evidence("https://example.com/a", r, mask=False)["snippet"]
+
+
+def test_client_code_keeps_no_secret_context():
+    token = "Ab7cDe9fGh2iJk4l" * 5
+    body = 'api_key = "' + token + '";\n-----BEGIN PRIVATE KEY-----\nPRIVATE_DATA'
+    findings, _, _ = exq.scan_client_code("https://example.com", body)
+    assert {f["sev"] for f in findings} == {"WYSOKIE", "KRYTYCZNE"}
+    assert token[:8] not in str(findings) and "PRIVATE_DATA" not in str(findings)
+    plain, _, _ = exq.scan_client_code("https://example.com", body, mask=False)
+    assert token[:8] in str(plain)
+
+
+@pytest.mark.parametrize("mask", [True, False])
+def test_nuclei_callback_masks_arbitrary_extractor_values(tmp_path, mask):
+    import json
+    from pathlib import Path
+    import netaudit_external as ext
+    host = {"ip": "192.0.2.1", "hostname": "example.com",
+            "ports": [{"port": 80, "proto": "tcp", "name": "http", "scripts": {}}]}
+    [(_, cmd, parse)] = ext.plan_nuclei({"example": host}, str(tmp_path), "nuclei", mask=mask)
+    file = Path(cmd[cmd.index("-o") + 1])
+    record = {"template-id": "test", "matched-at": "http://example.com:80/page?key=sensitive",
+              "extracted-results": ["unknown-data", "api_key=private-value"]}
+    file.write_text(json.dumps(record))
+    [finding] = parse()
+    assert "nuclei:test" in finding["detail"]
+    assert "page" in finding["detail"]
+    for secret in ["unknown-data", "private-value", "sensitive"]:
+        assert (secret in finding["detail"]) != mask

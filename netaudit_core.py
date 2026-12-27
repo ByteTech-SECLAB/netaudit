@@ -495,6 +495,7 @@ class ScanJob(threading.Thread):
         self._ui(self.on_progress, stage, None)
         self._log("$ " + " ".join(cmd))
         t0 = time.time()
+        hide_output = "-jsonl" in cmd and self.p.get("redact", True)
         master, slave = pty.openpty()
         try:
             self.proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave,
@@ -514,6 +515,8 @@ class ScanJob(threading.Thread):
                 while b"\n" in buf:
                     raw, buf = buf.split(b"\n", 1)
                     line = raw.decode("utf-8", errors="replace").replace("\r", "") + "\n"
+                    if hide_output:
+                        continue
                     self._log(line)
                     m = PROG_RX.search(line)
                     if m:
@@ -532,7 +535,7 @@ class ScanJob(threading.Thread):
                                       f"{stage} — {m.group(1).strip()}"
                                       + (f" (zostało ok. {eta.group(1)})" if eta and not hint else "") + hint,
                                       pct / 100)
-            if buf.strip():
+            if not hide_output and buf.strip():
                 self._log(buf.decode("utf-8", errors="replace"))
         finally:
             os.close(master)
@@ -632,7 +635,8 @@ class ScanJob(threading.Thread):
                 extra_jobs += ext.plan_testssl(full, self.raw, testssl)
             if nuclei:
                 extra_jobs += ext.plan_nuclei(full, self.raw, nuclei, p["nuclei"],
-                                              p.get("nuclei_sev", "low"), p.get("nuclei_login", False))
+                                              p.get("nuclei_sev", "low"), p.get("nuclei_login", False),
+                                              mask=p.get("redact", True))
             extra = []
             for i, (label, cmd, parse) in enumerate(extra_jobs, 1):
                 self._exec(f"Testy dodatkowe {i} z {len(extra_jobs)}: {label}", cmd)

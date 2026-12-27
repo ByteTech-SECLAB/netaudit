@@ -34,28 +34,57 @@ def raw(url, limit=64 * 1024, timeout=6):
             "body": data.decode("utf-8", errors="replace"), "headers": {k.lower(): v for k, v in headers.items()}}
 
 
-SECRET_LINE = re.compile(r"""((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|"""
-                         r"""connectionstring|db_pass\w*|auth\w*|credentials?|validationkey|decryptionkey)\w*(?:["']?\])*["']?\s*(?:=>|[:=,])\s*)"""
-                         r"""(?:"([^"\n]+)"|'([^'\n]+)'|([^"'\s<,;)}]+))""", re.I)
-# Wartość w cudzysłowie maskujemy w całości (także ze spacjami), cudzysłowy zostają dla czytelności.
+MASK = "••••••"
+_ASSIGN = re.compile(r"""(?<![\w-])([\w-]{1,128})(?:["']?\])?["']?[ \t]*(=>|[:=,])[ \t]*""")
+_SENSITIVE = re.compile(r"pass|pwd|secret|token|key|connectionstring|auth|credential|(?:url|uri|dsn)$", re.I)
+_PUBLIC_SETTINGS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_USERNAME", "DB_NAME", "DB_DATABASE", "APP_ENV", "APP_DEBUG"}
+_VALUE = re.compile(r""""(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)|[^'"\r\n][^\r\n]*""", re.S)
+_SCALAR = re.compile(r"""[^\r\n,}]+(?=,\s*["'][\w-]{1,128}["']\s*:|})""")
+_PEM = re.compile(r"(-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY-----).*?(?=-----END [A-Z0-9 ]{0,48}PRIVATE KEY-----|\Z)", re.S)
 
 
-def _mask_line_value(m):
-    q = '"' if m.group(2) is not None else "'" if m.group(3) is not None else ""
-    return m.group(1) + q + "••••••" + q
+def _assignments(text):
+    """Maskuj wartość z separatorami lub z escapowanymi cudzysłowami, także gdy urywa ją limit odczytu."""
+    parts, pos = [], 0
+    for m in _ASSIGN.finditer(text):
+        if m.start() < pos:
+            continue
+        key = m[1]
+        setting = m[2] == "=" and key.isupper() and key not in _PUBLIC_SETTINGS
+        if not setting and not _SENSITIVE.search(key):
+            continue
+        value = None
+        quotes = ('"', "'")
+        if (m[2] == ":" and m.start() and text[m.start() - 1] in quotes
+                and text[m.end():m.end() + 1] not in quotes):
+            value = _SCALAR.match(text, m.end())
+        value = value or _VALUE.match(text, m.end())
+        if not value or value[0] in ('""', "''"):
+            continue
+        quote = value[0][0] if value[0][0] in quotes else ""
+        parts.extend((text[pos:m.end()], quote + MASK + quote))
+        pos = value.end()
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def redact_url(url, mask=True):
+    if not mask:
+        return url
+    url = url.split("?", 1)[0].split("#", 1)[0]
+    return re.sub(r"(^|:)(//)[^/\s]+@", r"\1\2••••••@", url)
 
 
 def redact(text, mask=True):
-    """Maskuje wartości haseł/kluczy i skróty z .htpasswd – dowód w raporcie nie może być nowym wyciekiem.
-    mask=False (opcja skanu „redact”: False) zostawia tekst bez zmian – świadomy wybór użytkownika,
-    który chce zobaczyć, jakie hasło faktycznie wyciekło; raport dostaje wtedy wyraźne ostrzeżenie."""
+    """Maskowanie włączone domyślnie. Wyłączenie to świadomy wybór użytkownika."""
     if not mask:
         return text
-    text = SECRET_LINE.sub(_mask_line_value, text)
-    text = re.sub(r"^([\w.@-]+):(\$apr1\$|\$2[aby]\$|\{SHA\})?[./0-9A-Za-z$+=]{8,}$", r"\1:••••••", text, flags=re.M)
-    text = re.sub(r"(<(?:password|pass|pwd|secret|key|token)[^>]*>)[^<]+(</)", r"\1••••••\2", text, flags=re.I)
-    text = re.sub(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----).*?(-----END)", r"\1 •••••• \2", text, flags=re.S)
-    return text
+    text = _PEM.sub(r"\1 •••••• ", text)
+    text = re.sub(r"(://)[^/?#\s@]+@", r"\1••••••@", text)
+    text = re.sub(r"^([ \t]*[^:\s<>{}]+):(?:\$apr1\$|\$2[aby]\$|\{SHA\})?[./0-9A-Za-z$+=]{8,}[ \t]*\r?$",
+                  r"\1:••••••", text, flags=re.M)
+    text = re.sub(r"(<(?:password|pass|pwd|secret|key|token)\b[^<>]*>)[^<]+", r"\1••••••", text, flags=re.I)
+    return _assignments(text)
 
 
 # --- Sekrety i endpointy w kodzie wysyłanym do przeglądarki (JS/HTML) ----------------------------
@@ -214,9 +243,10 @@ def scan_client_code(base, main_body, max_js=MAX_JS, mask=True):
             sources.append((url if url.startswith(base) else url, r["body"]))
     seen_secret, groups = set(), {}       # jedna wartość = jedno znalezisko (bez względu na sposób wykrycia)
     endpoints = {}
-    hide = _mask_secret if mask else (lambda v: v)
 
     def _loc(src):
+        if mask:
+            src = redact_url(src)
         return src if src == "/" or not src.startswith(base) else src[len(base):] or "/"
 
     for src, body in sources:
@@ -226,20 +256,20 @@ def scan_client_code(base, main_body, max_js=MAX_JS, mask=True):
                 if val in seen_secret:
                     continue
                 seen_secret.add(val)
-                groups.setdefault(sev, []).append((name, _loc(src), hide(val) if m.lastindex else "", body, m.start()))
+                groups.setdefault(sev, []).append((name, _loc(src), _mask_secret(val) if name == "klucz AWS" else MASK, body, m.start()))
         for m in SECRET_NAMED.finditer(body):
             val = m.group(2)
             if val in seen_secret or not _looks_secret(val):
                 continue
             seen_secret.add(val)
-            groups.setdefault("WYSOKIE", []).append((m.group(1).lower(), _loc(src), hide(val), body, m.start()))
+            groups.setdefault("WYSOKIE", []).append((m.group(1).lower(), _loc(src), MASK, body, m.start()))
         for m in SECRET_QUERY.finditer(body):
             val = m.group(2)
             if val in seen_secret or not _looks_secret(val):
                 continue
             seen_secret.add(val)
             groups.setdefault("WYSOKIE", []).append((m.group(1).lower() + "= (w adresie żądania)",
-                                                      _loc(src), hide(val), body, m.start()))
+                                                      _loc(src), MASK, body, m.start()))
         for m in ENDPOINT_RX.finditer(body):
             ep = "/" + m.group(1).lstrip("./").lstrip("/")
             endpoints.setdefault(ep, set()).add(m.group(2).lower())
@@ -249,16 +279,12 @@ def scan_client_code(base, main_body, max_js=MAX_JS, mask=True):
         locs = sorted({loc for _n, loc, _mk, _b, _p in items})
         kinds = sorted({n for n, _loc, _mk, _b, _p in items})
         ev = []
-        for name, loc, mask, body, pos in items[:6]:
-            frag = body[max(0, pos - 24):pos + 48].replace("\n", " ").strip()
+        for name, loc, placeholder, body, pos in items[:6]:
+            # Otoczenie dopasowania może zawierać fragment innego sekretu.
             if mask:
-                frag = SECRET_QUERY.sub(lambda x: x.group(0)[:x.start(2) - x.start(0)] + hide(x.group(2)), frag)
-                frag = SECRET_NAMED.sub(lambda x: x.group(0).split(x.group(2))[0] + hide(x.group(2)), frag)
-            if mask:
-                for _n, rx, _s in SECRET_KNOWN:             # zamaskuj też znane formaty w kontekście
-                    frag = rx.sub(lambda x: hide(x.group(1)) if x.lastindex else "••••••", frag)
-            frag = redact(frag, mask)
-            # etykieta rodzaju (name) zostaje w opisie znaleziska – tłumaczonym; w dowodzie tylko fragment serwera
+                frag = f"{name}: {placeholder}"
+            else:
+                frag = body[max(0, pos - 24):pos + 48].replace("\n", " ").strip()
             ev.append({"url": base + (loc if loc != "/" else "/"), "status": 200, "ctype": "—", "size": 0,
                        "snippet": f"…{frag}…"})
         if sev == "KRYTYCZNE":
@@ -292,8 +318,7 @@ def scan_client_code(base, main_body, max_js=MAX_JS, mask=True):
             break
     lib_sources = sources + [(r, "") for r in refs]
     for lib in detect_js_libs(lib_sources):
-        loc = lib["loc"]
-        loc = loc if loc == "/" or not loc.startswith(base) else loc[len(base):] or "/"
+        loc = _loc(lib["loc"])
         findings.append({"sev": "INFO", "title": "__jslib__", "detail": "", "evidence": [], "verify": [],
                          "lib": {"name": lib["name"], "products": lib["products"], "version": lib["version"],
                                  "loc": loc, "base": base}})
@@ -302,18 +327,19 @@ def scan_client_code(base, main_body, max_js=MAX_JS, mask=True):
 
 def evidence(url, r, mask=True):
     """Dowód: co dokładnie odpowiedział serwer (bez ujawniania sekretów)."""
-    ev = {"url": url, "status": r["status"], "ctype": r["ctype"].split(";")[0] or "-", "size": len(r["data"])}
+    ev = {"url": redact_url(url, mask), "status": r["status"], "ctype": r["ctype"].split(";")[0] or "-", "size": len(r["data"])}
     data = r["data"]
     if data[:4] == b"PK\x03\x04":
         ev["snippet"] = "(archiwum ZIP – nagłówek PK)"
     elif data[:2] == b"\x1f\x8b":
         ev["snippet"] = "(archiwum GZIP)"
     elif LISTING_RX.search(r["body"]):
-        names = [unquote(h) for h in islice(_listing_links(r["body"]), 12)]
+        names = [redact_url(unquote(h), mask)[:140] for h in islice(_listing_links(r["body"]), 12)]
         ev["snippet"] = "Lista plików: " + ", ".join(names)
     else:
-        lines = [ln[:140] for ln in r["body"].replace("\r", "").split("\n") if ln.strip()][:8]
-        ev["snippet"] = redact("\n".join(lines), mask)
+        safe = redact(r["body"], mask)
+        lines = [ln[:140] for ln in safe.splitlines() if ln.strip()][:8]
+        ev["snippet"] = "\n".join(lines)
     return ev
 
 
