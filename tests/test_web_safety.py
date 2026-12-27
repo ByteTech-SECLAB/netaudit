@@ -242,3 +242,70 @@ def test_direct_requests_keep_scanned_ip_across_redirects(web_server, tmp_path, 
     assert result["one"][0]["rule"] == "tomcat"
     assert seen[:2] == ["/", "/ok"]
     assert addresses and set(addresses) == {"127.0.0.1"}
+
+
+def test_masked_http_responses_stay_private_through_server_report(web_server, tmp_path, monkeypatch):
+    """Synthetic HTTP and nmap inputs, real history and bilingual CLI report files."""
+    import os
+    from pathlib import Path
+    import stat
+    import subprocess
+    import sys
+
+    import netaudit_core as core
+    import netaudit_server as server
+
+    private = b"KEY_MATERIAL_ABC123"
+    token = b"t7zTEST_PREFIX_X9" * 10
+    main = (b'<title>Index of /</title><a href="/example.pem">cert</a>'
+            b'<script src="/app.js?token=query_VALUE_12"></script>')
+    base, seen = web_server({
+        "/": (200, {"Content-Type": "text/html; charset=idna"}, main),
+        "/app.js?token=query_VALUE_12": (200, {}, b'api_key = "' + token + b'";'),
+        "/example.pem": (200, {}, b"-----BEGIN PRIVATE KEY-----\n" + (private + b"\n") * 20
+                         + b"-----END PRIVATE KEY-----"),
+        "/.env": (200, {}, b"DB_USER=app\nDB_PASSWORD=pw;tail_VALUE_23\nAPP_KEY=config_VALUE_34\n"),
+        "/.git/config": (200, {}, b"[core]\n[remote]\nurl = https://test:git_VALUE_45@example.com/"),
+        "/web.config": (200, {}, b'<configuration><appSettings><add key="Token" value="xml_VALUE_56" />'
+                        b'</appSettings></configuration>'),
+    })
+    ip, port = "127.0.0.1", int(base.rsplit(":", 1)[1])
+    data = tmp_path / "netaudit"
+    for key, name in (("DATA_DIR", ""), ("SCAN_DIR", "scans"), ("RAW_DIR", "raw")):
+        monkeypatch.setattr(core, key, str(data / name))
+    xml = tmp_path / "fixture.xml"
+    xml.write_text(f'<nmaprun><host><status state="up"/><address addr="{ip}" addrtype="ipv4"/>'
+                   f'<ports><port protocol="tcp" portid="{port}"><state state="open"/>'
+                   '<service name="http"/></port></ports></host></nmaprun>')
+    monkeypatch.setattr(core.ScanJob, "build_phases", lambda self: [("local", [], str(xml))])
+    monkeypatch.setattr(core.ScanJob, "_exec", lambda *args: 0)
+    monkeypatch.setattr(core.cdb, "info", lambda: None)
+    params = dict(server.BASE_PARAMS, name="Test", targets=[ip], cve_source="none")
+    result = {}
+    job = core.ScanJob(params, False, lambda *_: None, lambda *_: None,
+                       lambda scan, err: result.update(scan=scan, err=err))
+    old = os.umask(0o022)
+    try:
+        job.run()
+        assert result["err"] is None
+        cmd = [sys.executable, server.__file__, "--config", str(data / "none.json"), "--data", str(data),
+               "--lang", "en,pl", "report", job.id]
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+    finally:
+        os.umask(old)
+    assert {"/example.pem", "/.env", "/.git/config", "/web.config", "/app.js?token=query_VALUE_12"} <= set(seen)
+    findings = result["scan"]["findings"]
+    assert any("Klucz lub token" in f["title"] for f in findings)
+    evidence = [e for f in findings for e in f.get("evidence", [])]
+    for path in ("/.env", "/example.pem", "/web.config", "/.git/config"):
+        assert any(e["url"] == base + path and ex.MASK in e["snippet"] for e in evidence)
+    report = (data / "reports" / "Test" / "latest").resolve(strict=True)
+    html = list(report.glob("*.html"))
+    assert len(html) == 2
+    for folder in [data, data / "raw", data / "scans", data / "reports", report.parent, report]:
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    for path in [*html, data / "scans" / (job.id + ".json"), report / "scan.json",
+                 report / "changes.txt", Path(job.raw) / "scan.log"]:
+        content = path.read_bytes()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert private not in content and token[:12] not in content and b"_VALUE_" not in content
