@@ -27,6 +27,7 @@ import uuid
 
 import netaudit_maildns as md
 import netaudit_net as net
+import netaudit_storage as storage
 from netaudit_i18n import NT
 
 try:
@@ -436,9 +437,6 @@ def remember(path, result):
         r["new"] = old is not None and r["name"] not in first
         r["first"] = first.setdefault(r["name"], day)
     store[result["domain"]] = {"date": result["date"], "names": first}
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
+    with storage.writer(path) as fh:
         json.dump(store, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
     return result

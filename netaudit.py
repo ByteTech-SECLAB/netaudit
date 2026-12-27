@@ -34,7 +34,8 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-from netaudit_cvedb import cve_rows
+import netaudit_storage as storage
+from netaudit_cvedb import cve_rows, valid_version
 
 # ---------------------------------------------------------------------------
 # Reguły
@@ -224,6 +225,8 @@ def soften_lan(findings):
 # Pomocnicze
 # ---------------------------------------------------------------------------
 def vtuple(s):
+    if not valid_version(s):
+        return None
     nums = re.findall(r"\d+", s or "")
     return tuple(int(n) for n in nums[:3]) if nums else None
 
@@ -246,7 +249,7 @@ def is_admin():
 def run_nmap(cmd):
     print("\n[*] " + " ".join(cmd) + "\n")
     try:
-        rc = subprocess.run(cmd).returncode
+        rc = subprocess.run(cmd, umask=0o077).returncode
     except KeyboardInterrupt:
         sys.exit("\n[!] Przerwano.")
     if rc != 0:
@@ -808,7 +811,7 @@ def main():
             "app_version": VERSION}
     html = prefix + ".html" if a.output else i18n.html_name(prefix)      # a name given by the user stays as it is
     write_html(html, findings, hosts, meta)
-    with open(prefix + ".json", "w", encoding="utf-8") as fh:
+    with storage.writer(prefix + ".json", private_parent=False) as fh:
         json.dump({"meta": meta, "findings": findings,
                    "hosts": [{k: v for k, v in h.items() if k not in ("hostscripts", "sites")} |
                              {"ports": [{k: v for k, v in p.items() if k != "scripts"} for p in h["ports"]]}

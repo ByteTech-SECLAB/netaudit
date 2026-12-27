@@ -33,6 +33,7 @@ import netaudit_external as ext  # noqa: E402
 import netaudit_fingerprint as fp  # noqa: E402
 import netaudit_exposure as exq  # noqa: E402
 import netaudit_net as net
+import netaudit_storage as storage
 import netaudit_maildns as md  # noqa: E402
 import netaudit_subdomains as sd  # noqa: E402
 
@@ -89,32 +90,60 @@ def host_to_json(h):
     return d
 
 
+def _read_scan(fd, sid):
+    if not storage.valid_id(sid):
+        raise ValueError("Niepoprawny identyfikator skanu")
+    with storage.reader(fd, sid + ".json") as fh:
+        data = json.load(fh)
+    if (not isinstance(data, dict) or data.get("id") != sid or not isinstance(data.get("started", ""), str)
+            or not isinstance(data.get("findings", []), list)):
+        raise ValueError("Niepoprawny plik danych")
+    return data
+
+
+def load_scan(sid):
+    with storage.directory(SCAN_DIR, create=False) as fd:
+        return _read_scan(fd, sid)
+
+
 def list_scans():
     out = []
     if not os.path.isdir(SCAN_DIR):
         return out
-    for fn in os.listdir(SCAN_DIR):
-        if fn.endswith(".json"):
-            try:
-                with open(os.path.join(SCAN_DIR, fn), encoding="utf-8") as fh:
-                    out.append(json.load(fh))
-            except Exception:
-                pass
+    with storage.directory(SCAN_DIR, create=False) as fd:
+        for fn in os.listdir(fd):
+            if fn.endswith(".json"):
+                try:
+                    out.append(_read_scan(fd, fn[:-5]))
+                except (OSError, ValueError, RecursionError):
+                    continue
     out.sort(key=lambda s: s.get("started", ""), reverse=True)
     return out
 
 
+def _prepare_data():
+    # Wspólny katalog wersji okienkowej i serwerowej, również po aktualizacji.
+    if os.path.dirname(SCAN_DIR) == DATA_DIR:
+        with storage.directory(DATA_DIR) as fd:
+            for name in ("profiles.json", "settings.json", "domains.json"):
+                try:
+                    with storage.reader(fd, name):
+                        pass
+                except FileNotFoundError:
+                    pass
+
+
 def save_scan(scan):
-    os.makedirs(SCAN_DIR, exist_ok=True)
-    with open(os.path.join(SCAN_DIR, scan["id"] + ".json"), "w", encoding="utf-8") as fh:
+    if not storage.valid_id(scan.get("id")):
+        raise ValueError("Niepoprawny identyfikator skanu")
+    _prepare_data()
+    storage.secure_tree(SCAN_DIR, suffixes=(".json",))
+    with storage.writer(os.path.join(SCAN_DIR, scan["id"] + ".json")) as fh:
         json.dump(scan, fh, ensure_ascii=False, indent=1)
 
 
 def delete_scan(sid):
-    p = os.path.join(SCAN_DIR, sid + ".json")
-    if os.path.exists(p):
-        os.remove(p)
-    shutil.rmtree(os.path.join(RAW_DIR, sid), ignore_errors=True)
+    return storage.delete_history(SCAN_DIR, RAW_DIR, sid)
 
 
 def compare_with_previous(scan):
@@ -145,10 +174,9 @@ def load_settings():
 
 def save_settings(d):
     """Zapisuje ustawienia, zachowując klucze, których d nie zawiera (np. język)."""
-    os.makedirs(DATA_DIR, exist_ok=True)
     cur = load_settings()
     cur.update(d)
-    with open(SETTINGS, "w", encoding="utf-8") as fh:
+    with storage.writer(SETTINGS) as fh:
         json.dump(cur, fh, ensure_ascii=False, indent=1)
 
 
@@ -188,8 +216,7 @@ def load_profiles():
 
 
 def save_profiles(profiles):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(PROFILES, "w", encoding="utf-8") as fh:
+    with storage.writer(PROFILES) as fh:
         json.dump(profiles, fh, ensure_ascii=False, indent=1)
 
 
@@ -347,9 +374,10 @@ class ScanJob(threading.Thread):
 
     def _save_log(self):
         try:
-            os.makedirs(self.raw, exist_ok=True)
+            storage.private_dir(RAW_DIR)
+            storage.secure_tree(self.raw)
             path = os.path.join(self.raw, "scan.log")
-            with open(path, "w", encoding="utf-8") as fh:
+            with storage.writer(path) as fh:
                 fh.write("".join(self.logbuf).replace("\ue000", "").replace("\ue001", ""))      # NT() marks
             return path
         except OSError:
@@ -429,7 +457,9 @@ class ScanJob(threading.Thread):
 
     def build_phases(self):
         p = self.p
-        os.makedirs(self.raw, exist_ok=True)
+        _prepare_data()
+        storage.secure_tree(RAW_DIR, depth=1)
+        os.mkdir(self.raw, 0o700)
         t4 = [t for t in p["targets"] if not is_v6(t)]
         t6 = [t for t in p["targets"] if is_v6(t)]
         if p.get("ipv6"):
@@ -499,7 +529,7 @@ class ScanJob(threading.Thread):
         master, slave = pty.openpty()
         try:
             self.proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave,
-                                         start_new_session=True, close_fds=True, preexec_fn=_make_ctty)
+                                         start_new_session=True, close_fds=True, umask=0o077, preexec_fn=_make_ctty)
         finally:
             os.close(slave)
         buf = b""
@@ -843,7 +873,7 @@ def report_basename(scan):
     who = scan.get("name") or "_".join(scan.get("targets", []))
     when = (scan.get("started") or "")[:16].replace("T", "_").replace(":", "") or \
         (scan.get("date") or "").replace(" ", "_").replace(":", "")
-    return f"{safe_name(who)}_{when}"
+    return f"{safe_name(who)}_{safe_name(when)}"
 
 
 def host_report_basename(e):

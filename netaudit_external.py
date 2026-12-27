@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 
+import netaudit_storage as storage
 from netaudit_exposure import MASK, redact_url
 
 SEV_MAP_TESTSSL = {"CRITICAL": "KRYTYCZNE", "HIGH": "WYSOKIE", "MEDIUM": "ŚREDNIE", "LOW": "NISKIE"}
@@ -271,7 +272,7 @@ def plan_nuclei(hosts, workdir, binary, profile="quick", min_sev="low", allow_lo
         safe = _file_id(h)
         lst = os.path.join(workdir, f"nuclei_{safe}.txt")
         res = os.path.join(workdir, f"nuclei_{safe}.jsonl")
-        with open(lst, "w", encoding="utf-8") as fh:
+        with storage.writer(lst) as fh:
             fh.write("\n".join(u for _, u in eps) + "\n")
         if os.path.exists(res):
             os.remove(res)

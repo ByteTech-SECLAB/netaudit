@@ -83,6 +83,8 @@ def load_config(argv):
 CFG = load_config(sys.argv[1:])
 
 import netaudit as na  # noqa: E402
+import netaudit_report as report
+import netaudit_storage as storage
 import netaudit_core as core  # noqa: E402
 import netaudit_cvedb as cdb  # noqa: E402
 import netaudit_external as ext  # noqa: E402
@@ -105,7 +107,7 @@ def stamp():
 
 def slug(s):
     s = re.sub(r"[^\w.-]+", "_", s.strip(), flags=re.UNICODE).strip("_")
-    return s[:60] or "skan"
+    return s[:60].strip(".") or "skan"
 
 
 # ---------------------------------------------------------------------------
@@ -177,8 +179,12 @@ def check_params(p):
 # ---------------------------------------------------------------------------
 class ScanLock:
     def __init__(self, wait=True):
-        os.makedirs(CFG["data"], exist_ok=True)
-        self.fh = open(os.path.join(CFG["data"], "scan.lock"), "w")
+        with storage.directory(CFG["data"]) as fd:
+            lock = os.open("scan.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=fd)
+            self.fh = os.fdopen(lock, "r+")
+            if os.fstat(lock).st_nlink != 1 or os.fstat(lock).st_uid != os.geteuid():
+                self.fh.close()
+                raise PermissionError("Niepoprawny plik danych")
         self.wait = wait
 
     def __enter__(self):
@@ -189,6 +195,7 @@ class ScanLock:
                 raise SystemExit(T("[!] Trwa inny skan – kończę (--no-wait)."))
             out(f"[{stamp()}] Trwa inny skan – czekam, aż się skończy…")
             fcntl.flock(self.fh, fcntl.LOCK_EX)
+        self.fh.truncate(0)
         self.fh.write(str(os.getpid()))
         self.fh.flush()
         return self
@@ -279,35 +286,47 @@ def summary_text(scan, ch, paths):
 def write_reports(scan, scans=None, dest=None):
     """Raport(y) HTML + podsumowanie zmian. Zwraca (katalog, ścieżki raportów, zmiany, plik podsumowania)."""
     scans = scans if scans is not None else core.list_scans()
-    base = dest or os.path.join(CFG["reports"], slug(scan.get("name") or "_".join(scan["targets"])),
-                                scan["started"][:19].replace("T", "_").replace(":", ""))
-    os.makedirs(base, exist_ok=True)
+    if dest:
+        # --out może wskazywać istniejący katalog użytkownika. Nie zmieniaj jego uprawnień.
+        base = os.path.abspath(dest)
+        with storage.directory(base, private=False) as fd:
+            if os.fstat(fd).st_mode & 0o077 or os.fstat(fd).st_uid != os.geteuid():
+                raise PermissionError("Wybierz prywatny katalog raportu (0700)")
+    else:
+        root = CFG["reports"]
+        if os.path.basename(root) == "reports":
+            storage.private_dir(root)
+        profile = os.path.join(root, slug(scan.get("name") or "_".join(scan["targets"])))
+        stamp = dt.datetime.fromisoformat(scan["started"]).strftime("%Y-%m-%d_%H%M%S")
+        base = os.path.join(profile, stamp)
+        storage.secure_tree(profile, depth=1, suffixes=(".html", ".json", ".txt"))
+        storage.private_dir(base)
     hosts = {h["ip"]: h for h in scan["hosts"]}
     meta = core.report_meta(scan, scans)
     paths = []
     first = i18n.lang()
-    for lg in CFG["langs"]:
-        i18n.set_lang(lg)
-        path = os.path.join(base, i18n.html_name(core.report_basename(scan)))
-        na.write_html(path, scan["findings"], hosts, meta)
-        paths.append(path)
-    i18n.set_lang(first)
+    try:
+        for lg in CFG["langs"]:
+            i18n.set_lang(lg)
+            path = os.path.join(base, i18n.html_name(core.report_basename(scan)))
+            with storage.writer(path) as fh:
+                fh.write(i18n.T_html(report.build_html(scan["findings"], hosts, meta)))
+            paths.append(path)
+    finally:
+        i18n.set_lang(first)
     ch = changes(scan, previous_scan(scan, scans))
     txt = T(summary_text(scan, ch, paths))
     summary = os.path.join(base, "zmiany.txt" if CFG["langs"][0] == "pl" else "changes.txt")
-    with open(summary, "w", encoding="utf-8") as fh:
+    with storage.writer(summary) as fh:
         fh.write(txt)
-    with open(os.path.join(base, "skan.json" if CFG["langs"][0] == "pl" else "scan.json"), "w",
-              encoding="utf-8") as fh:
+    filename = "skan.json" if CFG["langs"][0] == "pl" else "scan.json"
+    with storage.writer(os.path.join(base, filename)) as fh:
         json.dump(scan, fh, ensure_ascii=False, indent=1)
-    # „ostatni” → najnowszy raport tych celów
-    link = os.path.join(os.path.dirname(base), "ostatni" if CFG["langs"][0] == "pl" else "latest")
-    try:
-        if os.path.islink(link) or os.path.exists(link):
-            os.remove(link)
-        os.symlink(os.path.basename(base), link)
-    except OSError:
-        pass
+    if not dest:
+        try:
+            storage.latest_link(profile, "ostatni" if CFG["langs"][0] == "pl" else "latest", stamp)
+        except OSError:
+            pass  # nie wszystkie udziały obsługują dowiązania
     return base, paths, ch, summary
 
 
@@ -338,8 +357,8 @@ def prune(target_key, keep):
     same = [s for s in core.list_scans() if s.get("target_key") == target_key]
     n = 0
     for s in same[keep:]:
-        core.delete_scan(s["id"])
-        n += 1
+        if core.delete_scan(s["id"]):
+            n += 1
     return n
 
 
