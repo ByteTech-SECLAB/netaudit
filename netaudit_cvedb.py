@@ -11,6 +11,8 @@ Dopasowanie wykrytych wersji do CVE odbywa się lokalnie w SQLite, więc podczas
 
 Pobieranie respektuje zmienne https_proxy / HTTPS_PROXY (np. jeśli chcesz ściągać przez VPN).
 """
+import codecs
+from contextlib import closing
 import csv
 import datetime as dt
 import gzip
@@ -20,6 +22,8 @@ import re
 import sqlite3
 import tempfile
 import urllib.request
+
+import netaudit_storage as storage
 
 DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "netaudit")
 DB_PATH = os.path.join(DATA_DIR, "cve.sqlite")
@@ -72,8 +76,20 @@ class Cancelled(Exception):
 PRE = {"alpha", "beta", "rc", "pre", "dev", "preview"}
 
 
+def valid_version(value):
+    return isinstance(value, str) and 0 < len(value) <= 128
+
+
 def _tok(s):
-    return [int(t) if t.isdigit() else t for t in re.findall(r"\d+|[a-z]+", (s or "").lower())]
+    # Porównujemy liczby po długości i cyfrach bez konwersji nieograniczonych danych na int.
+    tokens = []
+    for t in re.findall(r"[0-9]+|[a-z]+", (s or "").lower()):
+        if t.isdigit():
+            digits = t.lstrip("0")
+            tokens.append((len(digits), digits))
+        else:
+            tokens.append(t)
+    return tokens
 
 
 def vercmp(a, b):
@@ -82,7 +98,7 @@ def vercmp(a, b):
     for x, y in zip(ta, tb):
         if x == y:
             continue
-        if isinstance(x, int) and isinstance(y, int):
+        if isinstance(x, tuple) and isinstance(y, tuple):
             return -1 if x < y else 1
         if isinstance(x, str) and isinstance(y, str):
             if (x in PRE) != (y in PRE):
@@ -104,6 +120,8 @@ def _generic(v):
 
 def version_matches(ver, v, u, vsi, vse, vei, vee):
     """Czy wykryta wersja `ver` pasuje do wpisu konfiguracji NVD."""
+    if not valid_version(ver):
+        return False
     if not _generic(v):
         if vercmp(v, ver) == 0:
             return True
@@ -128,48 +146,84 @@ def version_matches(ver, v, u, vsi, vse, vei, vee):
 # ---------------------------------------------------------------------------
 # Strumieniowe czytanie dużych plików JSON (bez ładowania całości do RAM)
 # ---------------------------------------------------------------------------
-def iter_feed(path, key="vulnerabilities"):
+# Osobne limity na plik sieciowy, rozwinięcie gzip i pojedynczy element JSON.
+MIB = 1 << 20
+MAX_DOWNLOAD = 128 * MIB
+MAX_NVD = 1024 * MIB
+MAX_HEADER = 2 * MIB
+MAX_ENTRY = 16 * MIB
+MAX_EPSS = 64 * MIB
+MAX_KEV = 16 * MIB
+MAX_EOL = 2 * MIB
+
+
+def _check_size(size, limit):
+    if size > limit:
+        raise ValueError(f"Przekroczono limit rozmiaru danych: {limit} B")
+
+
+def _chunks(stream, limit, chunk_size, cancelled=lambda: False):
+    total = 0
+    while True:
+        if cancelled():
+            raise Cancelled()
+        chunk = stream.read(min(chunk_size, limit - total + 1))
+        if not chunk:
+            return
+        total += len(chunk)
+        _check_size(total, limit)
+        yield chunk
+
+
+def _json(stream, limit):
+    return json.loads(b"".join(_chunks(stream, limit, 65536)).decode("utf-8"))
+
+
+def iter_feed(path, key="vulnerabilities", cancelled=lambda: False):
+    with gzip.open(path, "rb") as fh:
+        chunks = codecs.iterdecode(_chunks(fh, MAX_NVD, MIB, cancelled), "utf-8")
+        yield from _entries(chunks, key)
+
+
+def _entries(chunks, key):
     dec = json.JSONDecoder()
-    with gzip.open(path, "rt", encoding="utf-8") as fh:
-        buf, pos, eof = "", 0, False
-        marker = f'"{key}"'
-        while True:
-            chunk = fh.read(1 << 20)
-            if not chunk:
-                return
-            buf += chunk
-            i = buf.find(marker)
-            j = buf.find("[", i) if i >= 0 else -1
-            if j >= 0:
-                pos = j + 1
-                break
-        while True:
-            while True:
-                while pos < len(buf) and buf[pos] in " \t\r\n,":
-                    pos += 1
-                if pos < len(buf) or eof:
-                    break
-                chunk = fh.read(1 << 20)
-                if not chunk:
-                    eof = True
-                else:
-                    buf, pos = buf[pos:] + chunk, 0
-            if pos >= len(buf) or buf[pos] == "]":
+    marker = f'"{key}"'
+    buf = ""
+    for chunk in chunks:
+        buf += chunk
+        i = buf.find(marker)
+        j = buf.find("[", i) if i >= 0 else -1
+        if j >= 0:
+            _check_size(j + 1, MAX_HEADER)
+            buf = buf[j + 1:]
+            break
+        _check_size(len(buf), MAX_HEADER)
+    else:
+        raise ValueError("Niepoprawny plik NVD")
+
+    pos = 0
+    while True:
+        while pos < len(buf) and buf[pos] in " \t\r\n,":
+            pos += 1
+        if pos < len(buf):
+            if buf[pos] == "]":
+                # Sprawdź również limit oraz sumę kontrolną na końcu gzip.
+                for _ in chunks:
+                    pass
                 return
             try:
                 obj, end = dec.raw_decode(buf, pos)
             except json.JSONDecodeError:
-                if eof:
-                    raise
-                chunk = fh.read(1 << 20)
-                if not chunk:
-                    eof = True
-                buf, pos = buf[pos:] + chunk, 0
+                _check_size(len(buf) - pos, MAX_ENTRY)
+            else:
+                _check_size(end - pos, MAX_ENTRY)
+                yield obj
+                pos = end
                 continue
-            yield obj
-            pos = end
-            if pos > (1 << 21):
-                buf, pos = buf[pos:], 0
+        chunk = next(chunks, None)
+        if chunk is None:
+            raise ValueError("Niepoprawny plik NVD")
+        buf, pos = buf[pos:] + chunk, 0
 
 
 # ---------------------------------------------------------------------------
@@ -220,27 +274,28 @@ def _import_cve(con, item):
         con.executemany("INSERT INTO cpe_match VALUES (?,?,?,?,?,?,?,?,?)", rows)
 
 
-def _download(url, dest, progress, label, cancelled):
+def _download(url, dest, progress, label, cancelled, limit=None):
+    limit = min(MAX_DOWNLOAD, limit) if limit is not None else MAX_DOWNLOAD
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
+    with urllib.request.urlopen(req, timeout=120) as r:
+        length = r.headers.get("Content-Length") or "0"
+        if not re.fullmatch(r"[0-9]{1,20}", length):
+            raise ValueError("Niepoprawny nagłówek Content-Length")
+        total = int(length)
+        _check_size(total, limit)
         done = 0
-        while True:
-            if cancelled():
-                raise Cancelled()
-            chunk = r.read(1 << 16)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            progress(f"{label} – {done / 1048576:.1f} MB", done / total if total else None)
+        with open(dest, "wb") as f:
+            for chunk in _chunks(r, limit, 1 << 16, cancelled):
+                f.write(chunk)
+                done += len(chunk)
+                progress(f"{label} – {done / 1048576:.1f} MB", min(done / total, 1) if total else None)
 
 
 def _import_feed(con, url, tmpdir, progress, label, cancelled, log):
     gz = os.path.join(tmpdir, "feed.json.gz")
     _download(url, gz, progress, f"Pobieranie {label}", cancelled)
     n = 0
-    for item in iter_feed(gz):
+    for item in iter_feed(gz, cancelled=cancelled):
         _import_cve(con, item)
         n += 1
         if n % 2000 == 0:
@@ -257,14 +312,14 @@ def _import_kev(con, tmpdir, progress, cancelled, log):
     for url in KEV_URLS:
         try:
             p = os.path.join(tmpdir, "kev.json")
-            _download(url, p, progress, "Pobieranie CISA KEV", cancelled)
-            with open(p, encoding="utf-8") as fh:
-                data = json.load(fh)
-            con.execute("DELETE FROM kev")
-            con.executemany("INSERT OR REPLACE INTO kev VALUES (?,?,?,?)",
-                            [(v["cveID"], v.get("dateAdded"), v.get("knownRansomwareCampaignUse"),
-                              v.get("vulnerabilityName")) for v in data.get("vulnerabilities", [])])
-            con.commit()
+            _download(url, p, progress, "Pobieranie CISA KEV", cancelled, MAX_KEV)
+            with open(p, "rb") as fh:
+                data = _json(fh, MAX_KEV)
+            with con:
+                con.execute("DELETE FROM kev")
+                con.executemany("INSERT OR REPLACE INTO kev VALUES (?,?,?,?)",
+                                ((v["cveID"], v.get("dateAdded"), v.get("knownRansomwareCampaignUse"),
+                                  v.get("vulnerabilityName")) for v in data["vulnerabilities"]))
             log(f"CISA KEV: {len(data.get('vulnerabilities', []))} wpisów")
             return
         except Cancelled:
@@ -273,20 +328,34 @@ def _import_kev(con, tmpdir, progress, cancelled, log):
             log(f"Uwaga: nie udało się pobrać KEV z {url}: {e}")
 
 
+def _epss_lines(stream, cancelled):
+    total = 0
+    while True:
+        if cancelled():
+            raise Cancelled()
+        line = stream.readline(min(MAX_EPSS - total, 4096) + 1)
+        if not line:
+            return
+        total += len(line)
+        _check_size(total, MAX_EPSS)
+        _check_size(len(line), 4096)
+        if not line.startswith(b"#"):
+            yield line.decode("utf-8")
+
+
 def _import_epss(con, tmpdir, progress, cancelled, log):
     for url in EPSS_URLS:
         try:
             p = os.path.join(tmpdir, "epss.csv.gz")
             _download(url, p, progress, "Pobieranie EPSS", cancelled)
-            rows = []
-            with gzip.open(p, "rt", encoding="utf-8") as fh:
-                lines = (ln for ln in fh if not ln.startswith("#"))
-                for r in csv.DictReader(lines):
-                    rows.append((r["cve"], float(r["epss"]), float(r["percentile"])))
-            con.execute("DELETE FROM epss")
-            con.executemany("INSERT OR REPLACE INTO epss VALUES (?,?,?)", rows)
-            con.commit()
-            log(f"EPSS: {len(rows)} wpisów")
+            with gzip.open(p, "rb") as fh, con:
+                reader = csv.DictReader(_epss_lines(fh, cancelled))
+                con.execute("DELETE FROM epss")
+                rows = ((r["cve"], float(r["epss"]), float(r["percentile"])) for r in reader)
+                result = con.executemany("INSERT OR REPLACE INTO epss VALUES (?,?,?)", rows)
+                if not result.rowcount:
+                    raise ValueError("Niepoprawny plik EPSS")
+            log(f"EPSS: {result.rowcount} wpisów")
             return
         except Cancelled:
             raise
@@ -303,10 +372,10 @@ def _import_eol(con, tmpdir, progress, cancelled, log):
         try:
             req = urllib.request.Request(f"{EOL_BASE}/{slug}.json", headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=30) as r:
-                data = json.loads(r.read().decode("utf-8"))
+                data = _json(r, MAX_EOL)
         except Exception:  # noqa: BLE001 – brak produktu w serwisie albo błąd sieci: pomijamy
             continue
-        if not isinstance(data, list):
+        if not isinstance(data, list) or not all(isinstance(c, dict) for c in data):
             continue
         con.execute("DELETE FROM eol WHERE slug=?", (slug,))
         for c in data:
@@ -328,13 +397,16 @@ def _meta_get(con, k):
 
 def update(progress=lambda *a: None, log=lambda *a: None, cancelled=lambda: False, full=None):
     """Aktualizuje bazę. full=None → automatycznie (pełna przy braku bazy lub gdy starsza niż 7 dni)."""
-    os.makedirs(DATA_DIR, exist_ok=True)
+    storage.private_dir(DATA_DIR)
+    if os.path.lexists(DB_PATH):
+        with storage.read_private(DB_PATH):
+            pass
     now = dt.datetime.now(dt.timezone.utc)
     if full is None:
         full = True
         if os.path.exists(DB_PATH):
             try:
-                with sqlite3.connect(DB_PATH) as c:
+                with closing(sqlite3.connect(DB_PATH)) as c:
                     last = _meta_get(c, "nvd_synced")
                     schema = _meta_get(c, "schema")
                 if last and schema == SCHEMA_VERSION and now - dt.datetime.fromisoformat(last) < INCREMENTAL_MAX_AGE:
@@ -342,16 +414,14 @@ def update(progress=lambda *a: None, log=lambda *a: None, cancelled=lambda: Fals
             except Exception:  # noqa: BLE001
                 full = True
 
-    with tempfile.TemporaryDirectory(prefix="netaudit_cve_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="netaudit_cve_", dir=DATA_DIR) as tmp:
         if full:
-            target = DB_PATH + ".new"
-            if os.path.exists(target):
-                os.remove(target)
-            con = sqlite3.connect(target)
-            con.executescript(SCHEMA)
-            con.execute("PRAGMA journal_mode=OFF")
-            con.execute("PRAGMA synchronous=OFF")
-            try:
+            # Prywatna baza robocza na tym samym systemie plików co cel.
+            target = os.path.join(tmp, "cve.sqlite")
+            with closing(sqlite3.connect(target)) as con:
+                os.chmod(target, 0o600)
+                con.executescript(SCHEMA)
+                con.execute("PRAGMA synchronous=OFF")
                 # indeks potrzebny do DELETE przy imporcie; tworzony na pustej tabeli jest tani
                 con.execute("CREATE INDEX IF NOT EXISTS ix_cve ON cpe_match(cve)")
                 years = list(range(FIRST_YEAR, now.year + 1))
@@ -370,16 +440,9 @@ def update(progress=lambda *a: None, log=lambda *a: None, cancelled=lambda: Fals
                 con.execute("INSERT OR REPLACE INTO meta VALUES ('full_synced', ?)", (now.isoformat(),))
                 con.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (SCHEMA_VERSION,))
                 con.commit()
-                con.close()
-                os.replace(target, DB_PATH)
-            except BaseException:
-                con.close()
-                if os.path.exists(target):
-                    os.remove(target)
-                raise
+            os.replace(target, DB_PATH)
         else:
-            con = sqlite3.connect(DB_PATH)
-            try:
+            with closing(sqlite3.connect(DB_PATH)) as con:
                 log("Aktualizacja przyrostowa (zmiany z ostatnich 8 dni)")
                 _import_feed(con, f"{FEED_BASE}/nvdcve-2.0-modified.json.gz", tmp, progress,
                              "NVD – ostatnie zmiany", cancelled, log)
@@ -390,8 +453,6 @@ def update(progress=lambda *a: None, log=lambda *a: None, cancelled=lambda: Fals
                 con.executescript(INDEXES)
                 con.execute("INSERT OR REPLACE INTO meta VALUES ('nvd_synced', ?)", (now.isoformat(),))
                 con.commit()
-            finally:
-                con.close()
     return info()
 
 
@@ -399,7 +460,7 @@ def info():
     if not os.path.exists(DB_PATH):
         return None
     try:
-        with sqlite3.connect(DB_PATH) as c:
+        with closing(sqlite3.connect(DB_PATH)) as c:
             synced = _meta_get(c, "nvd_synced")
             if not synced:
                 return None
@@ -445,7 +506,7 @@ class CveDB:
             if part == "o" and vendor.lower() in GENERAL_OS_VENDORS:
                 continue
             ver = self._pick_version(cver, cupd, svc_version)
-            if not ver:
+            if not valid_version(ver):
                 continue
             for row in self.con.execute(
                     "SELECT cve,version,upd,vsi,vse,vei,vee FROM cpe_match WHERE vendor=? AND product=?",
@@ -456,7 +517,7 @@ class CveDB:
 
     def lookup_product(self, product, version):
         """Dopasowanie po samej nazwie produktu (np. wtyczki WordPress, gdzie producent jest nieznany)."""
-        if not version or not self._has_index("ix_p"):
+        if not valid_version(version) or not self._has_index("ix_p"):
             return []
         found = set()
         for row in self.con.execute(
@@ -500,7 +561,7 @@ class CveDB:
             for cid, vendor, product in self.con.execute(
                     f"SELECT DISTINCT cve, vendor, product FROM cpe_match WHERE cve IN ({q})", part):
                 lst = prods.setdefault(cid, [])
-                name = product if vendor in ("*", "-", "") or product.startswith(vendor) else f"{vendor} {product}"
+                name = product if not vendor or vendor in ("*", "-") or product.startswith(vendor) else f"{vendor} {product}"
                 name = name.replace("_", " ")
                 if name not in lst:
                     lst.append(name)

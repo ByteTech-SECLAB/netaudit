@@ -89,6 +89,15 @@ Scan history is kept.
 `$XDG_DATA_HOME/netaudit` – desktop: `~/.local/share/netaudit`, server: `/var/lib/netaudit`.
 Subdirectories: `scans/` (history, JSON), `raw/` (raw nmap logs), `reports/` (server), plus `profiles.json` and `settings.json`.
 
+NetAudit keeps history and reports in private directories (`0700`). Result files use `0600`.
+Raw tool output in `raw/` can contain passwords and keys even when evidence masking is enabled.
+Check older reports and copies before sharing them. Upgrading preserves their contents.
+
+Built-in web checks fetch scripts and follow redirects only within the same scheme, host and port.
+SMTP, zone transfer and DNS recursion checks require non-public addresses or networks to be listed explicitly as scan targets.
+Exclusions take priority. The app and installer grant capabilities only to the system copy of `/usr/bin/nmap`
+when root owns the file and its parent directories and only the owner can modify them.
+
 ## Development
 
 The code is currently a flat set of modules (a package refactor is planned).
@@ -97,6 +106,8 @@ The code is currently a flat set of modules (a package refactor is planned).
 |---|---|
 | `netaudit.py` | Engine / CLI: nmap XML parsing, rules and severities, scan context |
 | `netaudit_core.py` | Shared scan engine without GUI: jobs, history, profiles, comparisons |
+| `netaudit_net.py` | Destination and redirect restrictions, response deadlines |
+| `netaudit_storage.py` | Private files, report writes and history pruning |
 | `netaudit_gui.py` | GTK desktop app |
 | `netaudit_server.py` | Server edition CLI (scan, profiles, history, report, schedule…) |
 | `netaudit_cvedb.py` | Local CVE database (SQLite) |
@@ -113,7 +124,7 @@ The code is currently a flat set of modules (a package refactor is planned).
 Run the checks locally:
 
 ```
-python3 -m pip install pytest ruff
+python3 -m pip install pytest dnspython ruff
 ruff check .
 python3 -m pytest
 ```

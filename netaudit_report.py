@@ -9,6 +9,7 @@ import html
 import re
 
 import netaudit_brand as brand
+import netaudit_storage as storage
 from netaudit import SEV, SEV_RANK, host_label
 from netaudit_i18n import NT, T, T_html
 
@@ -853,12 +854,12 @@ def build_host_html(e):
 
 
 def write_host_html(path, e):
-    with open(path, "w", encoding="utf-8") as fh:
+    with storage.writer(path, private_parent=False) as fh:
         fh.write(T_html(build_host_html(e)))
 
 
 def write_html(path, findings, hosts, meta):
-    with open(path, "w", encoding="utf-8") as fh:
+    with storage.writer(path, private_parent=False) as fh:
         fh.write(T_html(build_html(findings, hosts, meta)))
 
 

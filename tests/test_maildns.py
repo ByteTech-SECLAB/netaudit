@@ -444,7 +444,9 @@ def fakes(calls, relay="open", axfr="allowed", resolver="open"):
     def rt(ip):
         calls.append(("resolver", ip))
         return {"status": resolver, "rcode": "NOERROR", "ra": True, "answers": ["96.7.128.198"]}
-    return {"smtp_test": smtp, "axfr": ax, "res_test": rt}
+    # The simulated servers use TEST-NET and a LAN address. Authorize only those fixtures.
+    scope = md.net.ScanScope(["203.0.113.0/24", "192.168.1.53"])
+    return {"smtp_test": smtp, "axfr": ax, "res_test": rt, "scope": scope}
 
 
 def test_check_domains_weights_by_exposure_and_dedup():
@@ -508,3 +510,92 @@ def test_domain_skipped_when_dns_server_does_not_confirm_it():
     logs = []
     assert md.check_domains(["firma.pl"], res, log=logs.append, **fakes([])) == []
     assert any("brak SOA" in x for x in logs)
+
+
+@pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.2", "169.254.1.1", "192.168.1.53", "::1", "fc00::1"])
+def test_dns_answers_are_not_authorization(ip):
+    import netaudit_subdomains as sd
+
+    res = FakeRes(DOMAIN)
+    res.a = lambda host: [ip]
+    calls = []
+    transports = fakes(calls)
+    transports.pop("scope")
+    md.check_domains(["firma.pl"], res, relay=True, log=lambda *_: None, **transports)
+    sd.names_from_axfr("firma.pl", res, lambda *_: None, transports["axfr"])
+    assert calls == []
+    scope = md.net.ScanScope([ip], [ip])
+    md.check_domains(["firma.pl"], res, relay=True, log=lambda *_: None, scope=scope, **transports)
+    assert calls == []
+    assert md.net.ScanScope([ip]).allows_dns(ip)
+
+
+def test_exclusions_include_subnets_names_and_ranges():
+    scope = md.net.ScanScope(["192.0.2.0/24"], ["192.0.2.10-20", "192.0.2.32/28", "a.example.com"])
+    assert not scope.allows_dns("192.0.2.17")
+    assert not scope.allows_dns("192.0.2.34")
+    assert not scope.allows_dns("192.0.2.9", "A.example.com.")
+    assert scope.allows_dns("192.0.2.9")
+
+
+def test_smtp_deadline_includes_greeting(serve):
+    import time
+
+    class Slow(socketserver.StreamRequestHandler):
+        def handle(self):
+            try:
+                for ch in b"220 welcome to this example service\r\n":
+                    self.wfile.write(bytes([ch]))
+                    time.sleep(.04)
+            except OSError:
+                pass
+
+    port = serve(Slow)
+    start = time.monotonic()
+    result = md.smtp_relay_test("127.0.0.1", "example.com", port=port, timeout=.2)
+    assert result["status"] == "unreachable"
+    assert time.monotonic() - start < 1
+
+
+def test_private_mapped_and_site_local_destinations():
+    scope = md.net.ScanScope(["192.0.2.0/24"], ["192.0.2.1"])
+    assert not scope.allows_dns("::ffff:192.0.2.1")
+    assert not scope.allows_dns("::ffff:127.0.0.1")
+    assert not scope.allows_dns("fec0::1")
+    assert not scope.allows_dns("ff02::1")
+    assert scope.allows_dns("::ffff:192.0.2.2")
+
+
+def test_skipped_nameservers_do_not_report_success():
+    import netaudit_subdomains as sd
+
+    res = FakeRes(DOMAIN)
+    res.a = lambda host: ["127.0.0.1"]
+    logs = []
+    calls = []
+    sd.names_from_axfr("firma.pl", res, logs.append, fakes(calls)["axfr"])
+    assert not calls and any("spoza zakresu" in s for s in logs)
+    assert not any("tak powinno być" in s for s in logs)
+
+
+def test_smtp_cancellation_interrupts_partial_line(serve):
+    import time
+    import threading
+
+    arrived = threading.Event()
+    release = threading.Event()
+
+    class Hold(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.wfile.write(b"220 partial")
+            arrived.set()
+            release.wait(3)
+
+    port = serve(Hold)
+    start = time.monotonic()
+    try:
+        result = md.smtp_relay_test("127.0.0.1", "example.com", port=port, timeout=3, cancelled=arrived.is_set)
+        assert arrived.is_set() and result["status"] == "unreachable"
+        assert time.monotonic() - start < 1.5
+    finally:
+        release.set()

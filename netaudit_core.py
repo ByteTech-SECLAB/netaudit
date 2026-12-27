@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import termios
@@ -32,6 +33,8 @@ import netaudit_cvedb as cdb  # noqa: E402
 import netaudit_external as ext  # noqa: E402
 import netaudit_fingerprint as fp  # noqa: E402
 import netaudit_exposure as exq  # noqa: E402
+import netaudit_net as net
+import netaudit_storage as storage
 import netaudit_maildns as md  # noqa: E402
 import netaudit_subdomains as sd  # noqa: E402
 
@@ -55,12 +58,32 @@ def nmap_path():
     return os.path.realpath(p) if p else None
 
 
+SYSTEM_NMAP = "/usr/bin/nmap"
+
+
+def trusted_nmap():
+    """Uprawnienia wolno nadać tylko systemowej kopii w katalogach chronionych przez roota."""
+    if nmap_path() != SYSTEM_NMAP:
+        return False
+    try:
+        for path in ("/", "/usr", "/usr/bin", SYSTEM_NMAP):
+            info = os.lstat(path)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+            if path == SYSTEM_NMAP:
+                return stat.S_ISREG(info.st_mode) and bool(info.st_mode & 0o111)
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+    except OSError:
+        return False
+
+
 def nmap_privileged():
     """Czy nmap może używać surowych gniazd (root albo setcap)."""
     if os.geteuid() == 0:
         return True
     nm = nmap_path()
-    gc = shutil.which("getcap") or "/usr/sbin/getcap"
+    gc = "/usr/sbin/getcap"
     if not nm or not os.path.exists(gc):
         return False
     try:
@@ -88,32 +111,75 @@ def host_to_json(h):
     return d
 
 
+def _read_scan(fd, sid):
+    if not storage.valid_id(sid):
+        raise ValueError("Niepoprawny identyfikator skanu")
+    with storage.reader(fd, sid + ".json") as fh:
+        data = json.load(fh)
+    # Do porównań i limitu historii wliczaj tylko użyteczne skany.
+    if (not isinstance(data, dict) or data.get("id") != sid
+            or not isinstance(data.get("started"), str) or not isinstance(data.get("date", ""), str)
+            or not isinstance(data.get("targets"), list) or not all(isinstance(t, str) for t in data["targets"])
+            or not isinstance(data.get("findings"), list) or not isinstance(data.get("hosts"), list)):
+        raise ValueError("Niepoprawny plik danych")
+    for f in data["findings"]:
+        if (not isinstance(f, dict) or not isinstance(f.get("ip"), str) or not isinstance(f.get("title"), str)
+                or not isinstance(f.get("port"), (int, str)) or f.get("sev") not in na.SEV):
+            raise ValueError("Niepoprawny plik danych")
+    for h in data["hosts"]:
+        if not isinstance(h, dict) or not isinstance(h.get("ip"), str) or not isinstance(h.get("ports", []), list):
+            raise ValueError("Niepoprawny plik danych")
+        for port in h.get("ports", []):
+            if not isinstance(port, dict) or "port" not in port or "proto" not in port:
+                raise ValueError("Niepoprawny plik danych")
+    started = dt.datetime.fromisoformat(data["started"])
+    data.setdefault("date", started.strftime("%Y-%m-%d %H:%M"))
+    return data
+
+
+def load_scan(sid):
+    with storage.directory(SCAN_DIR, create=False) as fd:
+        return _read_scan(fd, sid)
+
+
 def list_scans():
     out = []
     if not os.path.isdir(SCAN_DIR):
         return out
-    for fn in os.listdir(SCAN_DIR):
-        if fn.endswith(".json"):
-            try:
-                with open(os.path.join(SCAN_DIR, fn), encoding="utf-8") as fh:
-                    out.append(json.load(fh))
-            except Exception:
-                pass
+    with storage.directory(SCAN_DIR, create=False) as fd:
+        for fn in os.listdir(fd):
+            if fn.endswith(".json"):
+                try:
+                    out.append(_read_scan(fd, fn[:-5]))
+                except (OSError, ValueError, RecursionError):
+                    continue
     out.sort(key=lambda s: s.get("started", ""), reverse=True)
     return out
 
 
+def _prepare_data():
+    # Wspólny katalog wersji okienkowej i serwerowej, również po aktualizacji.
+    if os.path.dirname(SCAN_DIR) == DATA_DIR:
+        with storage.directory(DATA_DIR) as fd:
+            for name in ("profiles.json", "settings.json", "domains.json"):
+                try:
+                    with storage.reader(fd, name):
+                        pass
+                except FileNotFoundError:
+                    pass
+
+
 def save_scan(scan):
-    os.makedirs(SCAN_DIR, exist_ok=True)
-    with open(os.path.join(SCAN_DIR, scan["id"] + ".json"), "w", encoding="utf-8") as fh:
+    if not storage.valid_id(scan.get("id")):
+        raise ValueError("Niepoprawny identyfikator skanu")
+    _prepare_data()
+    storage.secure_tree(SCAN_DIR, suffixes=(".json",))
+    with storage.writer(os.path.join(SCAN_DIR, scan["id"] + ".json")) as fh:
         json.dump(scan, fh, ensure_ascii=False, indent=1)
 
 
 def delete_scan(sid):
-    p = os.path.join(SCAN_DIR, sid + ".json")
-    if os.path.exists(p):
-        os.remove(p)
-    shutil.rmtree(os.path.join(RAW_DIR, sid), ignore_errors=True)
+    return storage.delete_history(SCAN_DIR, RAW_DIR, sid)
 
 
 def compare_with_previous(scan):
@@ -129,14 +195,21 @@ def compare_with_previous(scan):
     cur = {fkey(f) for f in scan["findings"]}
     for f in scan["findings"]:
         f["new"] = fkey(f) not in old
-    scan["resolved"] = [f for f in prev["findings"] if fkey(f) not in cur]
+    for f in prev["findings"]:
+        if fkey(f) in cur:
+            continue
+        if scan.get("params", {}).get("redact", True):
+            # Starsze skany mogły przechować niezamaskowane dane także w opisie.
+            f = {k: f[k] for k in ("sev", "title", "ip", "hostname", "port", "site") if k in f}
+            f["detail"] = "Szczegóły są w poprzednim skanie."
+        scan["resolved"].append(f)
     scan["compared_to"] = {"id": prev["id"], "date": prev["date"]}
 
 
 
 def load_settings():
     try:
-        with open(SETTINGS, encoding="utf-8") as fh:
+        with storage.read_private(SETTINGS) as fh:
             return json.load(fh)
     except Exception:
         return {}
@@ -144,10 +217,9 @@ def load_settings():
 
 def save_settings(d):
     """Zapisuje ustawienia, zachowując klucze, których d nie zawiera (np. język)."""
-    os.makedirs(DATA_DIR, exist_ok=True)
     cur = load_settings()
     cur.update(d)
-    with open(SETTINGS, "w", encoding="utf-8") as fh:
+    with storage.writer(SETTINGS) as fh:
         json.dump(cur, fh, ensure_ascii=False, indent=1)
 
 
@@ -180,15 +252,14 @@ MAX_TARGETS = 256
 
 def load_profiles():
     try:
-        with open(PROFILES, encoding="utf-8") as fh:
+        with storage.read_private(PROFILES) as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return []
 
 
 def save_profiles(profiles):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(PROFILES, "w", encoding="utf-8") as fh:
+    with storage.writer(PROFILES) as fh:
         json.dump(profiles, fh, ensure_ascii=False, indent=1)
 
 
@@ -329,6 +400,7 @@ class ScanJob(threading.Thread):
         self.on_line, self.on_progress, self.on_done = on_line, on_progress, on_done
         self.proc = None
         self.cancelled = False
+        self.scope = net.ScanScope(params.get("targets", []), params.get("exclude", []))
         self.id = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         self.raw = os.path.join(RAW_DIR, self.id)
         self.logbuf = [f"NetAudit {na.VERSION} – skan rozpoczęty {dt.datetime.now():%Y-%m-%d %H:%M:%S}\n"]
@@ -345,9 +417,10 @@ class ScanJob(threading.Thread):
 
     def _save_log(self):
         try:
-            os.makedirs(self.raw, exist_ok=True)
+            storage.private_dir(RAW_DIR)
+            storage.secure_tree(self.raw)
             path = os.path.join(self.raw, "scan.log")
-            with open(path, "w", encoding="utf-8") as fh:
+            with storage.writer(path) as fh:
                 fh.write("".join(self.logbuf).replace("\ue000", "").replace("\ue001", ""))      # NT() marks
             return path
         except OSError:
@@ -427,7 +500,9 @@ class ScanJob(threading.Thread):
 
     def build_phases(self):
         p = self.p
-        os.makedirs(self.raw, exist_ok=True)
+        _prepare_data()
+        storage.secure_tree(RAW_DIR, depth=1)
+        os.mkdir(self.raw, 0o700)
         t4 = [t for t in p["targets"] if not is_v6(t)]
         t6 = [t for t in p["targets"] if is_v6(t)]
         if p.get("ipv6"):
@@ -464,6 +539,10 @@ class ScanJob(threading.Thread):
         """Other names on an already scanned address: only its web and TLS ports, asked by name."""
         for i, (first, others, v6) in enumerate(self.groups, 1):
             host = next((h for h in hosts.values() if h.get("target_name") == first and is_v6(h["ip"]) == v6), None)
+            if host:
+                others = [name for name in others if not self.scope.excluded(host["ip"], name)]
+                if not others:
+                    continue
             ports = sorted({p for p, _ in fp.endpoints(host)} | set(ext.tls_endpoints(host))) if host else []
             if not ports:
                 self._log("Bez otwartych portów WWW i TLS, więc nie ma czego sprawdzać osobno dla nazw: "
@@ -493,10 +572,11 @@ class ScanJob(threading.Thread):
         self._ui(self.on_progress, stage, None)
         self._log("$ " + " ".join(cmd))
         t0 = time.time()
+        hide_output = "-jsonl" in cmd and self.p.get("redact", True)
         master, slave = pty.openpty()
         try:
             self.proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave,
-                                         start_new_session=True, close_fds=True, preexec_fn=_make_ctty)
+                                         start_new_session=True, close_fds=True, umask=0o077, preexec_fn=_make_ctty)
         finally:
             os.close(slave)
         buf = b""
@@ -508,6 +588,8 @@ class ScanJob(threading.Thread):
                     break
                 if not data:
                     break
+                if hide_output:
+                    continue
                 buf += data
                 while b"\n" in buf:
                     raw, buf = buf.split(b"\n", 1)
@@ -530,7 +612,7 @@ class ScanJob(threading.Thread):
                                       f"{stage} — {m.group(1).strip()}"
                                       + (f" (zostało ok. {eta.group(1)})" if eta and not hint else "") + hint,
                                       pct / 100)
-            if buf.strip():
+            if not hide_output and buf.strip():
                 self._log(buf.decode("utf-8", errors="replace"))
         finally:
             os.close(master)
@@ -581,6 +663,7 @@ class ScanJob(threading.Thread):
 
             self._scan_sites(hosts)
             views = na.web_views(hosts)
+            web = {k: h for k, h in views.items() if not self.scope.excluded(h["ip"], h.get("target_name"))}
 
             # --- rozpoznawanie produktów (jak atakujący) i widok Shodana
             detections, shodan = {}, {}
@@ -588,7 +671,7 @@ class ScanJob(threading.Thread):
                 self._ui(self.on_progress, "Rozpoznawanie produktów na stronach WWW…", None)
                 self._log("Rozpoznawanie produktów (strony WWW i nierozpoznane porty):")
                 t0 = time.time()
-                detections = fp.fingerprint_hosts(views, None, lambda: self.cancelled, log=self._log)
+                detections = fp.fingerprint_hosts(web, None, lambda: self.cancelled, log=self._log)
                 if self.cancelled:
                     raise JobCancelled()
                 n = sum(1 for v in detections.values() for d in v)
@@ -599,7 +682,7 @@ class ScanJob(threading.Thread):
                 self._ui(self.on_progress, "Sprawdzanie listowania katalogów i wystawionych plików…", None)
                 self._log("Listowanie katalogów i wystawione pliki:")
                 t0 = time.time()
-                exposure = exq.check_hosts(views, detections, fp.endpoints,
+                exposure = exq.check_hosts(web, detections, fp.endpoints,
                                            lambda ip: p.get("public", True) and na.is_public(ip),
                                            lambda: self.cancelled, log=self._log,
                                            mask=p.get("redact", True))
@@ -618,7 +701,7 @@ class ScanJob(threading.Thread):
             extra_jobs = []
             testssl = p.get("tls") == "testssl" and ext.testssl_path()
             nuclei = p.get("nuclei", "off") != "off" and ext.nuclei_path()
-            full = {k: h for k, h in views.items() if wants_full_tests(p, h)}
+            full = {k: h for k, h in web.items() if wants_full_tests(p, h)}
             if (testssl or nuclei) and p.get("full_names") is not None:
                 self._log("Pełne testy (testssl, nuclei) tylko dla wybranych: " + (", ".join(p["full_names"]) or "–"))
                 seen = {(h.get("target_name") or "").lower() for h in full.values()} | {h["ip"] for h in full.values()}
@@ -629,7 +712,8 @@ class ScanJob(threading.Thread):
                 extra_jobs += ext.plan_testssl(full, self.raw, testssl)
             if nuclei:
                 extra_jobs += ext.plan_nuclei(full, self.raw, nuclei, p["nuclei"],
-                                              p.get("nuclei_sev", "low"), p.get("nuclei_login", False))
+                                              p.get("nuclei_sev", "low"), p.get("nuclei_login", False),
+                                              mask=p.get("redact", True))
             extra = []
             for i, (label, cmd, parse) in enumerate(extra_jobs, 1):
                 self._exec(f"Testy dodatkowe {i} z {len(extra_jobs)}: {label}", cmd)
@@ -669,6 +753,8 @@ class ScanJob(threading.Thread):
                         findings += fp.shodan_findings(h, shodan[key], db)
                 for f in libmarks:                       # przestarzałe biblioteki JS → CVE
                     lib = f["lib"]
+                    if not cdb.valid_version(lib.get("version")):
+                        continue
                     hits = []
                     if use_local and db is not None:
                         for prod in lib["products"]:
@@ -736,7 +822,7 @@ class ScanJob(threading.Thread):
         out = md.check_domains(domains, servers=servers, relay=p.get("mail_relay", False),
                                extra_selectors=p.get("dkim_selectors") or [],
                                exposed=lambda ip: na.host_exposed(ip, ctx, p.get("public", True)),
-                               cancelled=lambda: self.cancelled, log=self._log, dns_hosts=dns_hosts)
+                               cancelled=lambda: self.cancelled, log=self._log, dns_hosts=dns_hosts, scope=self.scope)
         self._log(f"Czas etapu: {fmt_duration(time.time() - t0)}")
         if self.cancelled:
             raise JobCancelled()
@@ -767,7 +853,7 @@ class ScanJob(threading.Thread):
             t0 = time.time()
             try:
                 res = sd.discover(domain, own, sources, [], RAW_DIR, scans, servers or None,
-                                  log=lambda m: self._log("  " + m), cancelled=lambda: self.cancelled)
+                                  log=lambda m: self._log("  " + m), cancelled=lambda: self.cancelled, scope=self.scope)
             except sd.Cancelled:
                 raise JobCancelled() from None
             except ValueError as e:              # the rest of the scan is still worth saving
@@ -834,7 +920,7 @@ def report_basename(scan):
     who = scan.get("name") or "_".join(scan.get("targets", []))
     when = (scan.get("started") or "")[:16].replace("T", "_").replace(":", "") or \
         (scan.get("date") or "").replace(" ", "_").replace(":", "")
-    return f"{safe_name(who)}_{when}"
+    return f"{safe_name(who)}_{safe_name(when)}"
 
 
 def host_report_basename(e):

@@ -26,6 +26,8 @@ import urllib.request
 import uuid
 
 import netaudit_maildns as md
+import netaudit_net as net
+import netaudit_storage as storage
 from netaudit_i18n import NT
 
 try:
@@ -124,24 +126,30 @@ def parse_import(text, domain):
     return sorted({n for n in (in_domain(x, domain) for x in found) if n})
 
 
-def names_from_axfr(domain, res, log, axfr=md.axfr_test):
+def names_from_axfr(domain, res, log, axfr=md.axfr_test, scope=net.DEFAULT_SCOPE):
     try:
         servers = res.ns(domain)
     except md.DNSError as e:
         log(f"Transfer strefy: błąd DNS ({NT(str(e))})")
         return []
+    skipped = False
     for host in servers[:6]:
         try:
             ips = res.a(host)
         except md.DNSError:
             continue
         for ip in ips[:2]:
+            if not scope.allows_dns(ip, host):
+                skipped = True
+                log(f"Pominięto adres spoza zakresu skanu: {NT(host)} ({NT(ip)})")
+                continue
             r = axfr(ip, domain)
             if r["status"] == "allowed":
                 log(f"Transfer strefy: serwer {NT(host)} oddał całą strefę. To błąd konfiguracji, "
                     "szczegóły pokaże moduł „Poczta i DNS domeny”.")
                 return r["names"]
-    log("Transfer strefy: serwery nazw go nie udostępniają (tak powinno być).")
+    if not skipped:
+        log("Transfer strefy: serwery nazw go nie udostępniają (tak powinno być).")
     return []
 
 
@@ -282,7 +290,7 @@ def sort_rows(rows):
 # ---------------------------------------------------------------------------
 def discover(domain, own=(), sources=("dict", "axfr", "scans"), imported=(), raw_dir="", scans=(), servers=None,
              log=lambda m: None, progress=lambda frac: None, cancelled=lambda: False, res=None, resolve=lookup,
-             ct=names_from_ct, axfr=md.axfr_test):
+             ct=names_from_ct, axfr=md.axfr_test, scope=net.DEFAULT_SCOPE):
     """Search one domain. Returns {"domain", "date", "sources", "rows": [...], "warnings": [...]}; a row has
     name, addrs, cnames, status, note, sources. Raises ValueError when DNS does not confirm the domain."""
     warnings = []
@@ -326,7 +334,7 @@ def discover(domain, own=(), sources=("dict", "axfr", "scans"), imported=(), raw
             warn(f"Rekordy {kind}: błąd DNS ({NT(str(e))})")
     check()
     if "axfr" in sources:
-        add(names_from_axfr(domain, res, log, axfr), "axfr")
+        add(names_from_axfr(domain, res, log, axfr, scope), "axfr")
         check()
     if "scans" in sources:
         log(f"Poprzednie skany: {add(names_from_scans(raw_dir, scans), 'scans')}")
@@ -422,7 +430,7 @@ def dangling_findings(domain, rows):
 def remember(path, result):
     """Marks names that were not there before ("first", "new") and stores the list in a local file."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with storage.read_private(path) as fh:
             store = json.load(fh)
     except (OSError, ValueError):
         store = {}
@@ -433,9 +441,6 @@ def remember(path, result):
         r["new"] = old is not None and r["name"] not in first
         r["first"] = first.setdefault(r["name"], day)
     store[result["domain"]] = {"date": result["date"], "names": first}
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
+    with storage.writer(path) as fh:
         json.dump(store, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
     return result

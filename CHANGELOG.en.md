@@ -8,6 +8,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ## [Unreleased]
 
+### Security
+
+- NetAudit masks passwords, keys and URL credentials before shortening evidence. With masking enabled it omits Nuclei extractor values and details of resolved findings from earlier scans.
+- Data directories are private (`0700`) and history and reports use `0600`. Writes guard against link substitution. History pruning validates scan IDs and only removes history and raw scan data.
+- Built-in web checks validate the scheme, host and port of redirects and scripts. Mail and DNS checks respect exclusions and skip non-public addresses outside the scan targets.
+- The installer and desktop app can grant permissions only to a protected `/usr/bin/nmap`. Profile import and systemd scheduling validate names and IDs.
+
+### Fixed
+
+- HTTP and SMTP responses have a total time limit. Page, script and directory listing parsers limit input and item counts.
+- Invalid product and library versions, character sets, links and malformed InternetDB responses no longer prevent other results from being saved.
+- The database updater limits the size of downloads and decompressed data for NVD, KEV, EPSS and end-of-life feeds.
+
 ## [0.27.1] - 2026-12-24
 
 **Clearer name of the new subdomains option.**

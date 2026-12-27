@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -83,6 +84,8 @@ def load_config(argv):
 CFG = load_config(sys.argv[1:])
 
 import netaudit as na  # noqa: E402
+import netaudit_report as report
+import netaudit_storage as storage
 import netaudit_core as core  # noqa: E402
 import netaudit_cvedb as cdb  # noqa: E402
 import netaudit_external as ext  # noqa: E402
@@ -105,7 +108,7 @@ def stamp():
 
 def slug(s):
     s = re.sub(r"[^\w.-]+", "_", s.strip(), flags=re.UNICODE).strip("_")
-    return s[:60] or "skan"
+    return s[:60].strip(".") or "skan"
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +129,8 @@ def find_profile(key):
     profs = core.load_profiles()
     k = key.lower()
     for p in profs:
-        if p.get("id") == key or p.get("name", "").lower() == k or slug(p.get("name", "")).lower() == k:
+        name = p.get("name", "")
+        if p.get("id") == key or (isinstance(name, str) and (name.lower() == k or slug(name).lower() == k)):
             return p
     return None
 
@@ -177,8 +181,17 @@ def check_params(p):
 # ---------------------------------------------------------------------------
 class ScanLock:
     def __init__(self, wait=True):
-        os.makedirs(CFG["data"], exist_ok=True)
-        self.fh = open(os.path.join(CFG["data"], "scan.lock"), "w")
+        with storage.directory(CFG["data"]) as fd:
+            lock = os.open("scan.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=fd)
+            try:
+                info = os.fstat(lock)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+                    raise PermissionError("Niepoprawny plik danych")
+                os.fchmod(lock, 0o600)
+                self.fh = os.fdopen(lock, "r+")
+            except BaseException:
+                os.close(lock)
+                raise
         self.wait = wait
 
     def __enter__(self):
@@ -186,9 +199,11 @@ class ScanLock:
             fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if not self.wait:
+                self.fh.close()
                 raise SystemExit(T("[!] Trwa inny skan – kończę (--no-wait)."))
             out(f"[{stamp()}] Trwa inny skan – czekam, aż się skończy…")
             fcntl.flock(self.fh, fcntl.LOCK_EX)
+        self.fh.truncate(0)
         self.fh.write(str(os.getpid()))
         self.fh.flush()
         return self
@@ -279,35 +294,57 @@ def summary_text(scan, ch, paths):
 def write_reports(scan, scans=None, dest=None):
     """Raport(y) HTML + podsumowanie zmian. Zwraca (katalog, ścieżki raportów, zmiany, plik podsumowania)."""
     scans = scans if scans is not None else core.list_scans()
-    base = dest or os.path.join(CFG["reports"], slug(scan.get("name") or "_".join(scan["targets"])),
-                                scan["started"][:19].replace("T", "_").replace(":", ""))
-    os.makedirs(base, exist_ok=True)
+    if dest:
+        # --out może wskazywać istniejący katalog użytkownika. Nie zmieniaj jego uprawnień.
+        base = os.path.abspath(dest)
+        with storage.directory(base, private=False) as fd:
+            info = os.fstat(fd)
+            if stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
+                raise PermissionError("Wybierz prywatny katalog raportu (0700)")
+    else:
+        root = CFG["reports"]
+        profile = os.path.join(root, slug(scan.get("name") or "_".join(scan["targets"])))
+        suffixes = (".html", ".json", ".txt")
+        if root == os.path.join(core.DATA_DIR, "reports"):
+            storage.private_dir(core.DATA_DIR)
+            storage.secure_tree(root, depth=2, suffixes=suffixes)
+        else:
+            # Nie zmieniaj praw do całego udziału wskazanego w konfiguracji.
+            with storage.directory(root, private=False) as fd:
+                info = os.fstat(fd)
+                if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+                    raise PermissionError("Wybierz prywatny katalog raportu (0700)")
+            storage.secure_tree(profile, depth=1, suffixes=suffixes)
+        stamp = dt.datetime.fromisoformat(scan["started"]).strftime("%Y-%m-%d_%H%M%S")
+        base = os.path.join(profile, stamp)
+        storage.private_dir(profile)
+        storage.private_dir(base)
     hosts = {h["ip"]: h for h in scan["hosts"]}
     meta = core.report_meta(scan, scans)
     paths = []
     first = i18n.lang()
-    for lg in CFG["langs"]:
-        i18n.set_lang(lg)
-        path = os.path.join(base, i18n.html_name(core.report_basename(scan)))
-        na.write_html(path, scan["findings"], hosts, meta)
-        paths.append(path)
-    i18n.set_lang(first)
+    try:
+        for lg in CFG["langs"]:
+            i18n.set_lang(lg)
+            path = os.path.join(base, i18n.html_name(core.report_basename(scan)))
+            with storage.writer(path) as fh:
+                fh.write(i18n.T_html(report.build_html(scan["findings"], hosts, meta)))
+            paths.append(path)
+    finally:
+        i18n.set_lang(first)
     ch = changes(scan, previous_scan(scan, scans))
     txt = T(summary_text(scan, ch, paths))
     summary = os.path.join(base, "zmiany.txt" if CFG["langs"][0] == "pl" else "changes.txt")
-    with open(summary, "w", encoding="utf-8") as fh:
+    with storage.writer(summary) as fh:
         fh.write(txt)
-    with open(os.path.join(base, "skan.json" if CFG["langs"][0] == "pl" else "scan.json"), "w",
-              encoding="utf-8") as fh:
+    filename = "skan.json" if CFG["langs"][0] == "pl" else "scan.json"
+    with storage.writer(os.path.join(base, filename)) as fh:
         json.dump(scan, fh, ensure_ascii=False, indent=1)
-    # „ostatni” → najnowszy raport tych celów
-    link = os.path.join(os.path.dirname(base), "ostatni" if CFG["langs"][0] == "pl" else "latest")
-    try:
-        if os.path.islink(link) or os.path.exists(link):
-            os.remove(link)
-        os.symlink(os.path.basename(base), link)
-    except OSError:
-        pass
+    if not dest:
+        try:
+            storage.latest_link(profile, "ostatni" if CFG["langs"][0] == "pl" else "latest", stamp)
+        except OSError:
+            pass  # nie wszystkie udziały obsługują dowiązania
     return base, paths, ch, summary
 
 
@@ -338,8 +375,8 @@ def prune(target_key, keep):
     same = [s for s in core.list_scans() if s.get("target_key") == target_key]
     n = 0
     for s in same[keep:]:
-        core.delete_scan(s["id"])
-        n += 1
+        if core.delete_scan(s["id"]):
+            n += 1
     return n
 
 
@@ -428,7 +465,7 @@ def cmd_scan(a):
         scans = core.list_scans()
         base, paths, ch, summary = write_reports(scan, scans)
         removed = prune(scan["target_key"], int(a.keep if a.keep is not None else CFG.get("keep") or 0))
-    with open(summary, encoding="utf-8") as fh:
+    with storage.read_private(summary) as fh:
         print(fh.read(), end="")
     if removed:
         out(f"Usunięto starsze skany z historii: {removed}")
@@ -463,6 +500,7 @@ def save_domain_profile(a, res):
         unknown = core.unknown_full_names(params)
         if unknown:
             raise ValueError(f"Pełne testy: „{V(unknown[0])}” nie ma na liście celów.")
+    _check_profile_name(a.save_profile)
     core.save_profiles([*core.load_profiles(), {"id": uuid.uuid4().hex[:10], "name": a.save_profile, "category": "",
                                                 "params": params}])
     addrs = {ip for r in res["rows"] if r["status"] == "own" for ip in r["addrs"]}
@@ -542,6 +580,22 @@ def cmd_profile_show(a):
     return 0
 
 
+def _check_profile_id(pid):
+    if not storage.valid_id(pid):
+        raise SystemExit(T("[!] Profil ma niepoprawny identyfikator – zaimportuj go ponownie."))
+
+
+def _unit_line(value):
+    # Końcowy ukośnik łączy dwie linie w pliku jednostki systemd.
+    return (isinstance(value, str) and value.isprintable() and value.strip()
+            and not value.rstrip().endswith("\\"))
+
+
+def _check_profile_name(name):
+    if not _unit_line(name):
+        raise SystemExit(T("[!] Niepoprawna nazwa profilu. Podaj nazwę w jednym wierszu."))
+
+
 def cmd_profile_import(a):
     try:
         with open(a.file, encoding="utf-8") as fh:
@@ -552,15 +606,28 @@ def cmd_profile_import(a):
     cur = [] if a.replace else core.load_profiles()
     n_new = n_upd = 0
     for it in items:
+        if not isinstance(it, dict):
+            raise SystemExit(T("[!] Niepoprawny format profilu."))
         if "params" not in it:                       # sam słownik parametrów (np. z eksportu skanu)
-            it = {"name": it.get("name") or " ".join(it.get("targets", [])), "params": it}
-        if not it.get("name"):
-            continue
+            targets = it.get("targets", [])
+            if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
+                raise SystemExit(T("[!] Niepoprawny format profilu."))
+            it = {"name": it.get("name") or " ".join(targets), "params": it}
+        if not isinstance(it["params"], dict) or not isinstance(it.get("category", ""), str):
+            raise SystemExit(T("[!] Niepoprawny format profilu."))
+        _check_profile_name(it.get("name"))
         it.setdefault("id", uuid.uuid4().hex[:10])
+        _check_profile_id(it["id"])
         it.setdefault("category", "")
-        ex = next((p for p in cur if p.get("id") == it["id"] or p["name"].lower() == it["name"].lower()), None)
-        if ex:
-            ex.update({k: v for k, v in it.items() if k != "id"})
+        ex = next((p for p in cur if p.get("id") == it["id"]), None)
+        if ex is None:
+            ex = next((p for p in cur if isinstance(p.get("name"), str)
+                       and p["name"].lower() == it["name"].lower()), None)
+        if ex is not None:
+            # Zachowaj powiązanie z istniejącym timerem, o ile identyfikator jest poprawny.
+            if storage.valid_id(ex.get("id")):
+                it["id"] = ex["id"]
+            ex.update(it)
             n_upd += 1
         else:
             cur.append(it)
@@ -603,7 +670,7 @@ def cmd_report(a):
     if not s:
         raise SystemExit(T(f"[!] Nie ma skanu {V(a.scan_id)}. Lista: netaudit-server history"))
     base, paths, ch, summary = write_reports(s, scans, dest=a.out)
-    with open(summary, encoding="utf-8") as fh:
+    with storage.read_private(summary) as fh:
         print(fh.read(), end="")
     return 0
 
@@ -652,6 +719,7 @@ def cmd_status(a):
 # Harmonogram (systemd)
 # ---------------------------------------------------------------------------
 def _unit(pid):
+    _check_profile_id(pid)
     return f"netaudit-scan@{pid}.timer"
 
 
@@ -661,8 +729,8 @@ def scheduled():
     if not os.path.isdir(UNIT_DIR):
         return res
     for fn in os.listdir(UNIT_DIR):
-        m = re.match(r"^netaudit-scan@([\w-]+)\.timer$", fn)
-        if not m:
+        m = re.fullmatch(r"netaudit-scan@(.+)\.timer", fn)
+        if not m or not storage.valid_id(m.group(1)):
             continue
         cal = ""
         try:
@@ -711,27 +779,30 @@ def cmd_schedule(a):
     p = find_profile(a.profile or "")
     if not p:
         raise SystemExit(T(f"[!] Nie ma profilu „{V(a.profile)}”."))
-    if not re.match(r"^[\w-]+$", p.get("id", "")):
-        raise SystemExit(T("[!] Profil ma niepoprawny identyfikator – zaimportuj go ponownie."))
+    _check_profile_id(p.get("id"))
     if a.action == "remove":
         schedule_remove(p)
         out(f"Usunięto harmonogram profilu: {V(p['name'])}")
         return 0
-    _need_root()
+    _check_profile_name(p.get("name"))
+    name = p["name"].replace("%", "%%")   # literalny znak procentu w Description=
     cal = a.calendar
+    if not _unit_line(cal) or "%" in cal:
+        raise SystemExit(T("[!] Niepoprawny termin harmonogramu."))
+    _need_root()
     aliases = {"codziennie": "*-*-* 02:30", "daily": "*-*-* 02:30",
                "tydzien": "Sun *-*-* 03:00", "tydzień": "Sun *-*-* 03:00", "weekly": "Sun *-*-* 03:00",
                "miesiac": "*-*-01 03:30", "miesiąc": "*-*-01 03:30", "monthly": "*-*-01 03:30"}
     cal = aliases.get(cal.lower(), cal)
     if shutil.which("systemd-analyze"):
-        r = subprocess.run(["systemd-analyze", "calendar", cal], capture_output=True, text=True)
+        r = subprocess.run(["systemd-analyze", "calendar", "--", cal], capture_output=True, text=True)
         if r.returncode:
             raise SystemExit(T(f"[!] Niepoprawny termin „{V(cal)}”. Przykłady: \"*-*-* 02:30\" (codziennie), "
                                f"\"Mon *-*-* 03:00\" (poniedziałki), \"*-*-01 04:00\" (1. dzień miesiąca)."))
-    unit = (f"[Unit]\nDescription=NetAudit – harmonogram skanu: {p['name']}\n\n"
+    unit = (f"[Unit]\nDescription=NetAudit – harmonogram skanu: {name}\n\n"
             f"[Timer]\nOnCalendar={cal}\nPersistent=true\nRandomizedDelaySec={int(a.random_delay)}\n"
             f"Unit=netaudit-scan@{p['id']}.service\n\n[Install]\nWantedBy=timers.target\n")
-    with open(os.path.join(UNIT_DIR, _unit(p["id"])), "w", encoding="utf-8") as fh:
+    with storage.writer(os.path.join(UNIT_DIR, _unit(p["id"])), private_parent=False) as fh:
         fh.write(unit)
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "enable", "--now", _unit(p["id"])], check=True, capture_output=True)
@@ -858,7 +929,10 @@ def main():
         return 0
     if a.cmd == "schedule" and a.action in ("set", "remove") and not a.profile:
         ap.error(T("podaj profil"))
-    return a.fn(a)
+    try:
+        return a.fn(a)
+    except (OSError, ValueError) as e:
+        raise SystemExit("[!] " + T(str(e))) from None
 
 
 if __name__ == "__main__":

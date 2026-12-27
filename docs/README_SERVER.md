@@ -33,6 +33,9 @@ Skany wymagają roota (UDP dla SNMP/IPMI i wykrywanie systemu), dlatego poleceni
 3. **Skan próbny:** `sudo netaudit-server scan --profile "Serwery publiczne"`
 4. **Harmonogram:** `sudo netaudit-server schedule set "Serwery publiczne" weekly`
 
+Importuj tylko zaufane profile. Nazwa musi być niepusta, mieścić się w jednym wierszu i nie może kończyć się znakiem `\`.
+Identyfikator może zawierać od 1 do 200 liter ASCII, cyfr, łączników i znaków podkreślenia. Przy ustawianiu harmonogramu program sprawdza te dane ponownie.
+
 ## Polecenia
 
 | Polecenie | Co robi |
@@ -44,7 +47,7 @@ Skany wymagają roota (UDP dla SNMP/IPMI i wykrywanie systemu), dlatego poleceni
 | `profile-import PLIK` | import profili (scala po nazwie/ID; `--replace` zastępuje wszystkie) |
 | `profile-delete NAZWA` | usuwa profil i jego harmonogram |
 | `history [-p NAZWA]` | historia skanów |
-| `report ID` | ponownie tworzy raport skanu z historii |
+| `report ID [--out KATALOG]` | ponowne utworzenie raportu na podstawie skanu z historii |
 | `subdomains DOMENA` | lista subdomen: dokąd prowadzą i czyje to serwery (bez skanowania) |
 | `update-db` | aktualizacja lokalnej bazy CVE / KEV / końca wsparcia |
 | `schedule list` / `set NAZWA TERMIN` / `remove NAZWA` | harmonogram (systemd) |
@@ -62,6 +65,10 @@ Opcje `scan`:
 - `--full-tests CEL…`: testssl i nuclei tylko dla tych celów; pozostałe dostają podstawowy test TLS;
 - `--subdomains DOMENA…`: sprawdź też subdomeny, zgłoś nowe i porzucone (nowe nie są skanowane); `--subdomains-ct` pyta dodatkowo crt.sh, który zobaczy nazwę domeny;
 - `-v`: pełny log nmapa na ekranie.
+
+Wbudowane testy WWW odrzucają przekierowania i skrypty zmieniające protokół, host lub port.
+Dla adresów niepublicznych z rekordów MX i NS testy SMTP, transferu strefy i rekursji DNS wymagają jawnego wskazania adresu IP lub sieci w celach skanu. Wykluczenia mają pierwszeństwo.
+Sama nazwa domeny ani lista `--own` nie upoważniają do połączeń z siecią wewnętrzną. Polecenie `subdomains` pomija niepubliczne serwery przy transferze strefy.
 
 Opcje `subdomains`:
 - `--own ADRES…`: adresy IP i podsieci Twoich serwerów, np. `203.0.113.0/28`; zapamiętywane na kolejne uruchomienia;
@@ -116,7 +123,12 @@ Logi skanów: `journalctl -u 'netaudit-scan@*'`. Pełny log nmapa jest w `/var/l
 
 Ten sam tekst trafia do logu (journal).
 
-Pliki ze `skan.json` (albo z `/var/lib/netaudit/scans/`) można skopiować do `~/.local/share/netaudit/scans/` na komputerze z aplikacją. Pojawią się wtedy w jej historii i w raportach hostów.
+Katalogi danych, profili raportów i skanów mają uprawnienia `0700`, a historia i pliki raportów `0600`.
+Polecenie `report ID --out KATALOG` tworzy prywatny katalog. Jeśli katalog istnieje, musi należeć do użytkownika uruchamiającego program i mieć uprawnienia `0700`. Ścieżki do katalogów nie mogą zawierać dowiązań symbolicznych.
+
+Aby przenieść skan do aplikacji, skopiuj plik z `/var/lib/netaudit/scans/` do `~/.local/share/netaudit/scans/` użytkownika aplikacji i zachowaj nazwę `<id>.json`. Jeżeli kopiujesz `skan.json` z raportu, nazwij kopię zgodnie z wartością pola `id`. Plik powinien należeć do użytkownika aplikacji.
+
+Przy włączonym maskowaniu lista rozwiązanych problemów odsyła do szczegółów w poprzednim skanie. Surowe pliki narzędzi w `raw/`, w tym wyniki Nuclei, mogą nadal zawierać sekrety. Aktualizacja ogranicza dostęp do starszych plików przy korzystaniu z danych i zapisie raportów. Sprawdź treść starszych skanów, kopii zapasowych i eksportów przed ich udostępnieniem.
 
 ## Konfiguracja – `/etc/netaudit/server.json`
 
@@ -133,7 +145,7 @@ Pliki ze `skan.json` (albo z `/var/lib/netaudit/scans/`) można skopiować do `~
 
 - `lang`: język raportów i komunikatów: `pl`, `en` albo `pl,en` (raport w obu językach);
 - `keep`: ile skanów tych samych celów trzymać (0 = wszystkie; raporty w katalogu `reports` zostają);
-- `reports`: może wskazywać udział sieciowy (np. zamontowany NFS/SMB);
+- `reports` może wskazywać udział z obsługą uprawnień uniksowych i atomowej zmiany nazw. Katalog główny udziału musi należeć do roota lub użytkownika skanu i nie może pozwalać na zapis grupie ani pozostałym użytkownikom. Udostępniaj tylko sprawdzone kopie wybranym odbiorcom.
 - `hook`: polecenie uruchamiane po skanie, **gdy coś się zmieniło** (z `hook_always: true` – po każdym).
 
 ### Powiadomienia (hook)

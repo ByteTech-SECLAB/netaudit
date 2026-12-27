@@ -12,66 +12,103 @@ Lekki test (ok. 25–35 zapytań na stronę), bezpieczny także dla urządzeń w
 Każde znalezisko jest potwierdzane treścią odpowiedzi, a nie samym kodem 200 – strony zwracające 200 na wszystko
 („miękkie 404”) nie dają fałszywych alarmów.
 """
+from itertools import islice
+import json
 import re
 import threading
 import uuid
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urlsplit
 
-import urllib.error
-import urllib.request
-
-from netaudit_fingerprint import UA, _ctx, fetch
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a, **k):
-        return None
-
-
-_RAW = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ctx()), _NoRedirect())
+import netaudit_net as net
+from netaudit_cvedb import valid_version
+from netaudit_fingerprint import fetch, read_http
 
 
 def raw(url, limit=64 * 1024, timeout=6):
     """Pobranie BEZ podążania za przekierowaniami. Przekierowanie (np. z HAProxy na stronę logowania)
     to nie jest plik – zwracamy jego kod (30x), a nie stronę docelową."""
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
-    try:
-        r = _RAW.open(req, timeout=timeout)
-        status, headers, data = r.status, r.headers, r.read(limit)
-    except urllib.error.HTTPError as e:
-        status, headers = e.code, e.headers
-        try:
-            data = e.read(limit)
-        except Exception:  # noqa: BLE001
-            data = b""
-    except Exception:  # noqa: BLE001
+    result = read_http(url, timeout, limit)
+    if not result:
         return None
+    status, headers, data, _ = result
     return {"status": status, "ctype": (headers.get("Content-Type") or "").lower(), "data": data,
             "body": data.decode("utf-8", errors="replace"), "headers": {k.lower(): v for k, v in headers.items()}}
 
 
-SECRET_LINE = re.compile(r"""((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|"""
-                         r"""connectionstring|db_pass\w*|auth\w*|credentials?|validationkey|decryptionkey)\w*(?:["']?\])*["']?\s*(?:=>|[:=,])\s*)"""
-                         r"""(?:"([^"\n]+)"|'([^'\n]+)'|([^"'\s<,;)}]+))""", re.I)
-# Wartość w cudzysłowie maskujemy w całości (także ze spacjami), cudzysłowy zostają dla czytelności.
+MASK = "••••••"
+_ASSIGN = re.compile(r"""(?<![\w-])([\w-]{1,128})(?:["']?\])?["']?[ \t]*(=>|[:=,])[ \t]*""")
+_SENSITIVE = re.compile(r"pass|pwd|secret|token|key|connectionstring|auth|credential|(?:url|uri|dsn)$", re.I)
+_PUBLIC_SETTINGS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_USERNAME", "DB_NAME", "DB_DATABASE", "APP_ENV", "APP_DEBUG",
+                    "HOST", "HOSTNAME", "PORT", "USER", "USERNAME"}
+_VALUE = re.compile(r""""(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)|[^'"\r\n][^\r\n]*""", re.S)
+_SCALAR = re.compile(r"""[^\r\n,}]+(?=,\s*["'][\w-]{1,128}["']\s*:|})""")
+_PEM = re.compile(r"(-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY-----).*?(?=-----END [A-Z0-9 ]{0,48}PRIVATE KEY-----|\Z)", re.S)
 
 
-def _mask_line_value(m):
-    q = '"' if m.group(2) is not None else "'" if m.group(3) is not None else ""
-    return m.group(1) + q + "••••••" + q
+def _assignments(text):
+    """Maskuj wartości przed skróceniem tekstu, także gdy urywa je limit odczytu."""
+    parts, pos = [], 0
+    quotes = ('"', "'")
+    for m in _ASSIGN.finditer(text):
+        if m.start() < pos:
+            continue
+        key, sep = m.groups()
+        start = m.end()
+        if start == len(text):
+            break
+        before = text[m.start() - 1] if m.start() else ""
+        field = sep == ":" and before in quotes
+        setting = sep in ("=", "=>") or (sep == ":" and (field or not before or before.isspace())
+                                        and not text.startswith("//", start))
+        if not (setting and key.upper() not in _PUBLIC_SETTINGS) and not _SENSITIVE.search(key):
+            continue
+        # W obiekcie JSON maskuj osobne pola, a w tablicy całą wartość.
+        if field and text[start] == "{":
+            continue
+        quote = ""
+        if field and text[start] == "[":
+            try:
+                _, end = json.JSONDecoder().raw_decode(text, start)
+            except (ValueError, RecursionError):
+                end = len(text)
+        else:
+            value = _SCALAR.match(text, start) if field and text[start] not in quotes else None
+            value = value or _VALUE.match(text, start)
+            if not value:
+                continue
+            end = value.end()
+            if text[start] in quotes:
+                quote = text[start]
+                if sep == "=" and end < len(text) and text[end] not in " \t\r\n,;}>)/#":
+                    # Sklejone fragmenty wartości, np. w zmiennej środowiskowej.
+                    end = re.compile(r"[^\r\n]*").match(text, end).end()
+                elif value[0] in ('""', "''"):
+                    continue
+        parts.extend((text[pos:start], quote + MASK + quote))
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def redact_url(url, mask=True):
+    if not mask:
+        return url
+    url = url.split("?", 1)[0].split("#", 1)[0]
+    return re.sub(r"(^|:)(//)[^/\s]+@", r"\1\2••••••@", url)
 
 
 def redact(text, mask=True):
-    """Maskuje wartości haseł/kluczy i skróty z .htpasswd – dowód w raporcie nie może być nowym wyciekiem.
-    mask=False (opcja skanu „redact”: False) zostawia tekst bez zmian – świadomy wybór użytkownika,
-    który chce zobaczyć, jakie hasło faktycznie wyciekło; raport dostaje wtedy wyraźne ostrzeżenie."""
+    """Maskowanie włączone domyślnie. Wyłączenie to świadomy wybór użytkownika."""
     if not mask:
         return text
-    text = SECRET_LINE.sub(_mask_line_value, text)
-    text = re.sub(r"^([\w.@-]+):(\$apr1\$|\$2[aby]\$|\{SHA\})?[./0-9A-Za-z$+=]{8,}$", r"\1:••••••", text, flags=re.M)
-    text = re.sub(r"(<(?:password|pass|pwd|secret|key|token)[^>]*>)[^<]+(</)", r"\1••••••\2", text, flags=re.I)
-    text = re.sub(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----).*?(-----END)", r"\1 •••••• \2", text, flags=re.S)
-    return text
+    text = _PEM.sub(r"\1 •••••• ", text)
+    text = re.sub(r"(://)[^/?#\s]+@", r"\1••••••@", text)
+    text = re.sub(r"^([ \t]*[^:\s<>{}]+):(?:\$apr1\$|\$2[aby]\$|\{SHA\})?[./0-9A-Za-z$+=]{8,}[ \t]*\r?$",
+                  r"\1:••••••", text, flags=re.M)
+    text = re.sub(r"<!\[CDATA\[.*?(?:\]\]>|\Z)", MASK, text, flags=re.S)
+    text = re.sub(r"(<(?:password|pass|pwd|secret|key|token|value|connectionString)\b[^<>]*>)[^<]+",
+                  r"\1••••••", text, flags=re.I)
+    return _assignments(text)
 
 
 # --- Sekrety i endpointy w kodzie wysyłanym do przeglądarki (JS/HTML) ----------------------------
@@ -86,7 +123,7 @@ SECRET_KNOWN = [
     ("token Slack", re.compile(r"\b(xox[baprs]-[0-9A-Za-z-]{10,})"), "WYSOKIE"),
     ("token GitHub", re.compile(r"\b(gh[pousr]_[0-9A-Za-z]{30,})"), "WYSOKIE"),
     ("klucz Stripe", re.compile(r"\b(sk_live_[0-9A-Za-z]{16,})"), "WYSOKIE"),
-    ("token JWT", re.compile(r"\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,})"), "WYSOKIE"),
+    ("token JWT", re.compile(r"(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,16384}\.[A-Za-z0-9_-]{6,4096})"), "WYSOKIE"),
 ]
 # Nazwane przypisania w kodzie: nazwa klucza, potem wartość w cudzysłowie.
 SECRET_NAMED = re.compile(
@@ -100,8 +137,8 @@ SECRET_QUERY = re.compile(
 SECRET_PLACEHOLDERS = {"your_api_key", "your-api-key", "api_key_here", "changeme", "placeholder", "example",
                        "xxxxxxxxxxxx", "undefined", "null", "token", "secret", "password"}
 # Endpointy backendu sterowane parametrem action= – tylko do WYPISANIA (pasywnie), nigdy nie odpytujemy.
-ENDPOINT_RX = re.compile(r"""([A-Za-z0-9_./-]+\.(?:php|aspx?|jsp|cgi|do|py|rb))\?(?:[A-Za-z0-9_]+=[^"'&\s]*&)*"""
-                         r"""action=([A-Za-z0-9_]+)""", re.I)
+ENDPOINT_RX = re.compile(r"""(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]{1,512}\.(?:php|aspx?|jsp|cgi|do|py|rb))\?(?:[A-Za-z0-9_]{1,64}=[^"'&\s]{0,256}&){0,16}"""
+                         r"""action=([A-Za-z0-9_]{1,128})(?![A-Za-z0-9_])""", re.I)
 
 
 # Biblioteki JS po stronie klienta: wersję bierzemy z nazwy pliku (pewne) i z typowych banerów w treści.
@@ -139,7 +176,7 @@ JS_LIBS = [
      [rf"axios/{VER}"]),
     ("Underscore.js", ["underscore", "underscore.js"],
      [rf"underscore[.-]{VER}(?:\.min)?\.js"], []),
-    ("AngularJS", ["angular.js", "angularjs"], [], [rf"angular.*?full:\s*[\"']{VER}"]),
+    ("AngularJS", ["angular.js", "angularjs"], [], [rf"angular.{{0,256}}?full:\s*[\"']{VER}"]),
 ]
 JS_LIBS = [(n, p, [re.compile(x, re.I) for x in fx], [re.compile(x, re.I) for x in cx]) for n, p, fx, cx in JS_LIBS]
 
@@ -161,10 +198,10 @@ def detect_js_libs(sources):
                     if m:
                         ver = m.group(1)
                         break
-            if ver and (name, ver) not in seen:
+            if valid_version(ver) and (name, ver) not in seen:
                 seen.add((name, ver))
                 out.append({"name": name, "products": products, "version": ver,
-                            "loc": src if src == "/" or not src.startswith("http") else src})
+                            "loc": src})
     return out
 
 
@@ -188,35 +225,52 @@ def _mask_secret(v):
     return (v[:4] + "…" + "•" * 6) if len(v) >= 8 else "•" * 6
 
 
-def _script_srcs(body, base):
-    """Adresy plików JS dołączonych do strony (tylko ten sam host)."""
-    host = urlsplit(base).netloc
-    out = []
-    for ref in re.findall(r"""<script[^>]+src\s*=\s*["']([^"']+)""", body, re.I):
-        u = urlsplit(ref)
-        if u.scheme and u.netloc and u.netloc != host:
-            continue
-        full = urljoin(base + "/", ref)
-        if full not in out:
-            out.append(full)
-    return out
+# Znak < zaczyna następny znacznik, także gdy poprzedni nie był domknięty.
+_TAG = re.compile(r"<(a|script|link)\b([^<>]{0,8192})>", re.I)
+_REF = re.compile(r"""(?:^|\s)(href|src|action)\s*=\s*["']([^"'<>]{1,4096})["']""", re.I)
+MAX_REFS = 256
+MAX_JS = 12
 
 
-def scan_client_code(base, main_body, max_js=12, mask=True):
+def _tag_refs(body, tags):
+    for tag in _TAG.finditer(body):
+        name = tag[1].lower()
+        if name in tags:
+            for attr in _REF.finditer(tag[2]):
+                if attr[1].lower() == ("src" if name == "script" else "href"):
+                    yield attr[2]
+                    break
+
+
+def _script_srcs(body, base, limit=MAX_JS):
+    """Ładujemy tylko zasoby z tego samego protokołu, adresu i portu."""
+    out = {}
+    if limit > 0:
+        for ref in _tag_refs(body, {"script"}):
+            full = net.local_url(base + "/", ref)
+            if full:
+                out[full] = None
+                if len(out) >= limit:
+                    break
+    return list(out)
+
+
+def scan_client_code(base, main_body, max_js=MAX_JS, mask=True):
     """Szuka w HTML strony i w jej plikach JS: (1) zaszytych kluczy/tokenów, (2) endpointów z action=.
     Zwraca (findings, endpoints, n_req). Pobiera tylko pliki JS strony – żadnych zapytań zgadywanych."""
     sources = [("/", main_body)]
     n_req = 0
-    for url in _script_srcs(main_body, base)[:max_js]:
+    for url in _script_srcs(main_body, base, max_js):
         r = fetch(url)
         n_req += 1
         if r and r.get("body"):
-            sources.append((url if url.startswith(base) else url, r["body"]))
+            sources.append((url, r["body"]))
     seen_secret, groups = set(), {}       # jedna wartość = jedno znalezisko (bez względu na sposób wykrycia)
     endpoints = {}
-    hide = _mask_secret if mask else (lambda v: v)
 
     def _loc(src):
+        if mask:
+            src = redact_url(src)
         return src if src == "/" or not src.startswith(base) else src[len(base):] or "/"
 
     for src, body in sources:
@@ -226,20 +280,20 @@ def scan_client_code(base, main_body, max_js=12, mask=True):
                 if val in seen_secret:
                     continue
                 seen_secret.add(val)
-                groups.setdefault(sev, []).append((name, _loc(src), hide(val) if m.lastindex else "", body, m.start()))
+                groups.setdefault(sev, []).append((name, _loc(src), _mask_secret(val) if name == "klucz AWS" else MASK, body, m.start()))
         for m in SECRET_NAMED.finditer(body):
             val = m.group(2)
             if val in seen_secret or not _looks_secret(val):
                 continue
             seen_secret.add(val)
-            groups.setdefault("WYSOKIE", []).append((m.group(1).lower(), _loc(src), hide(val), body, m.start()))
+            groups.setdefault("WYSOKIE", []).append((m.group(1).lower(), _loc(src), MASK, body, m.start()))
         for m in SECRET_QUERY.finditer(body):
             val = m.group(2)
             if val in seen_secret or not _looks_secret(val):
                 continue
             seen_secret.add(val)
             groups.setdefault("WYSOKIE", []).append((m.group(1).lower() + "= (w adresie żądania)",
-                                                      _loc(src), hide(val), body, m.start()))
+                                                      _loc(src), MASK, body, m.start()))
         for m in ENDPOINT_RX.finditer(body):
             ep = "/" + m.group(1).lstrip("./").lstrip("/")
             endpoints.setdefault(ep, set()).add(m.group(2).lower())
@@ -249,16 +303,12 @@ def scan_client_code(base, main_body, max_js=12, mask=True):
         locs = sorted({loc for _n, loc, _mk, _b, _p in items})
         kinds = sorted({n for n, _loc, _mk, _b, _p in items})
         ev = []
-        for name, loc, mask, body, pos in items[:6]:
-            frag = body[max(0, pos - 24):pos + 48].replace("\n", " ").strip()
+        for name, loc, placeholder, body, pos in items[:6]:
+            # Otoczenie dopasowania może zawierać fragment innego sekretu.
             if mask:
-                frag = SECRET_QUERY.sub(lambda x: x.group(0)[:x.start(2) - x.start(0)] + hide(x.group(2)), frag)
-                frag = SECRET_NAMED.sub(lambda x: x.group(0).split(x.group(2))[0] + hide(x.group(2)), frag)
-            if mask:
-                for _n, rx, _s in SECRET_KNOWN:             # zamaskuj też znane formaty w kontekście
-                    frag = rx.sub(lambda x: hide(x.group(1)) if x.lastindex else "••••••", frag)
-            frag = redact(frag, mask)
-            # etykieta rodzaju (name) zostaje w opisie znaleziska – tłumaczonym; w dowodzie tylko fragment serwera
+                frag = f"{name}: {placeholder}"
+            else:
+                frag = body[max(0, pos - 24):pos + 48].replace("\n", " ").strip()
             ev.append({"url": base + (loc if loc != "/" else "/"), "status": 200, "ctype": "—", "size": 0,
                        "snippet": f"…{frag}…"})
         if sev == "KRYTYCZNE":
@@ -285,11 +335,14 @@ def scan_client_code(base, main_body, max_js=12, mask=True):
     # biblioteki JS – marker do wzbogacenia o CVE w rdzeniu (tam jest otwarta baza CVE).
     # Oprócz pobranych plików patrzymy też na adresy wszystkich <script src>/<link> (także z CDN) –
     # wersja w nazwie pliku jest pewna, a pliku z innego hosta nie pobieramy.
-    refs = re.findall(r"""<(?:script[^>]+src|link[^>]+href)\s*=\s*["']([^"']+)""", main_body, re.I)
+    refs = {}
+    for ref in _tag_refs(main_body, {"script", "link"}):
+        refs[ref] = None
+        if len(refs) >= MAX_REFS:
+            break
     lib_sources = sources + [(r, "") for r in refs]
     for lib in detect_js_libs(lib_sources):
-        loc = lib["loc"]
-        loc = loc if loc == "/" or not loc.startswith(base) else loc[len(base):] or "/"
+        loc = _loc(lib["loc"])
         findings.append({"sev": "INFO", "title": "__jslib__", "detail": "", "evidence": [], "verify": [],
                          "lib": {"name": lib["name"], "products": lib["products"], "version": lib["version"],
                                  "loc": loc, "base": base}})
@@ -298,18 +351,19 @@ def scan_client_code(base, main_body, max_js=12, mask=True):
 
 def evidence(url, r, mask=True):
     """Dowód: co dokładnie odpowiedział serwer (bez ujawniania sekretów)."""
-    ev = {"url": url, "status": r["status"], "ctype": r["ctype"].split(";")[0] or "-", "size": len(r["data"])}
+    ev = {"url": redact_url(url, mask), "status": r["status"], "ctype": r["ctype"].split(";")[0] or "-", "size": len(r["data"])}
     data = r["data"]
     if data[:4] == b"PK\x03\x04":
         ev["snippet"] = "(archiwum ZIP – nagłówek PK)"
     elif data[:2] == b"\x1f\x8b":
         ev["snippet"] = "(archiwum GZIP)"
     elif LISTING_RX.search(r["body"]):
-        names = [unquote(h) for h in _listing_links(r["body"])][:12]
+        names = [redact_url(unquote(h), mask)[:140] for h in islice(_listing_links(r["body"]), 12)]
         ev["snippet"] = "Lista plików: " + ", ".join(names)
     else:
-        lines = [ln[:140] for ln in r["body"].replace("\r", "").split("\n") if ln.strip()][:8]
-        ev["snippet"] = redact("\n".join(lines), mask)
+        safe = redact(r["body"], mask)
+        lines = [ln[:140] for ln in safe.splitlines() if ln.strip()][:8]
+        ev["snippet"] = "\n".join(lines)
     return ev
 
 
@@ -335,7 +389,7 @@ MAX_DIRS = 24
 
 # (ścieżka, regex potwierdzający treść, waga, tytuł, opis)
 GENERIC_FILES = [
-    ("/.env", r"^\s*[A-Z][A-Z0-9_]{2,}\s*=", "KRYTYCZNE", "Plik .env dostępny z sieci",
+    ("/.env", r"^[ \t]*[A-Z][A-Z0-9_]{2,}[ \t]*=", "KRYTYCZNE", "Plik .env dostępny z sieci",
      "Plik konfiguracyjny aplikacji – zwykle zawiera hasła do bazy i klucze API."),
     ("/.git/HEAD", r"^ref: refs/", "WYSOKIE", "HTTP: repozytorium .git dostępne z sieci",
      "Z katalogu .git da się odtworzyć kod strony razem z historią."),
@@ -350,19 +404,41 @@ GENERIC_FILES = [
 # Pliki konfiguracyjne, kopie i zrzuty, które przez błędną konfigurację serwera (brak blokady plików ukrytych,
 # AllowOverride None, kopie zostawione przez edytor lub skrypt backupu) trafiają do internetu – niezależnie od aplikacji.
 # (ścieżki, regex potwierdzający treść, waga, tytuł, opis, tekst=True gdy odpowiedź nie może być stroną HTML)
-_ENV = r"^\s*[A-Z][A-Z0-9_]{2,}\s*="
+_ENV = r"^[ \t]*[A-Z][A-Z0-9_]{2,}[ \t]*="
 _PHPCFG = r"<\?php|define\s*\(\s*['\"]DB_|\$db_?pass|password\s*[=>]"
 _SECRET = (r"""["']?(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|token|"""
-           r"""connectionstring|db_pass\w*|private[_-]?key)["']?\s*[:=]\s*["']?[^\s"',}]{3,}""")
+           r"""connectionstring|db_pass\w{0,80}|private[_-]?key)["']?\s*[:=]\s*["']?[^\s"',}]{3,}""")
+
+_HTPASSWD = re.compile(r"[^:\s<>{}]+:(?:\$apr1\$[./0-9A-Za-z]{8}\$[./0-9A-Za-z]{22}|\$2[aby]\$\d\d\$[./0-9A-Za-z]{53}|"
+                       r"\{SHA\}[A-Za-z0-9+/]{27}=|[./0-9A-Za-z]{13})", re.I)
+
+
+def _htpasswd(body):
+    entries = [line.strip() for line in body.splitlines() if line.strip()]
+    return bool(entries) and all(_HTPASSWD.fullmatch(line) for line in entries)
+
+
+def _web_config(body):
+    prefix = re.match(r"\s*(?:<\?xml[^>]*>\s*)?", body, re.I)
+    pos = prefix.end()
+    while body.startswith("<!--", pos):
+        end = body.find("-->", pos + 4)
+        if end == -1:
+            return False
+        pos = end + 3
+        while pos < len(body) and body[pos].isspace():
+            pos += 1
+    return bool(re.compile(r"<configuration[\s>]", re.I).match(body, pos))
+
+
 CONFIG_FILES = [
     (["/.env.bak", "/.env.old", "/.env.local", "/.env.production", "/.env.dev", "/.env.example.bak"], _ENV,
      "KRYTYCZNE", "Plik .env dostępny z sieci",
      "Zmienne środowiskowe aplikacji – zwykle hasła do bazy i klucze API.", True),
-    (["/.htpasswd"], r"\A(\s*[^:\s<>{}]+:(\$apr1\$[./0-9A-Za-z]{8}\$[./0-9A-Za-z]{22}|\$2[aby]\$\d\d\$[./0-9A-Za-z]{53}|"
-     r"\{SHA\}[A-Za-z0-9+/]{27}=|[./0-9A-Za-z]{13})\s*\n?)+\s*\Z", "KRYTYCZNE",
+    (["/.htpasswd"], _htpasswd, "KRYTYCZNE",
      "Plik z hasłami serwera WWW dostępny (.htpasswd)",
      "Skróty haseł do chronionych katalogów – można je łamać offline.", True),
-    (["/.htaccess"], r"^\s*(RewriteEngine\s+(on|off)|RewriteRule\s+\S+\s+\S+|Options\s+[-+]?\w|Deny\s+from|"
+    (["/.htaccess"], r"^[ \t]*(RewriteEngine\s+(on|off)|RewriteRule\s+\S+\s+\S+|Options\s+[-+]?\w|Deny\s+from|"
      r"Allow\s+from|Require\s+(all|ip|valid-user)|AuthType\s+\w|AuthUserFile\s+/|<IfModule\s|<Files(Match)?\s|"
      r"php_(value|flag)\s|SetEnv\s|ErrorDocument\s+\d{3})", "ŚREDNIE", "Pliki ukryte serwera dostępne (.htaccess)",
      "Serwer nie blokuje plików zaczynających się od kropki – brak reguły <FilesMatch \"^\\.\">. Ujawnia "
@@ -372,7 +448,7 @@ CONFIG_FILES = [
     (["/.svn/entries", "/.svn/wc.db", "/.hg/hgrc", "/.bzr/README"], r"^\d+\s*$|SQLite format|\[paths\]|Bazaar",
      "WYSOKIE", "Repozytorium kodu (SVN/Mercurial/Bazaar) dostępne z sieci",
      "Z metadanych repozytorium da się pobrać kod źródłowy strony.", True),
-    (["/web.config", "/Web.config"], r"\A\s*(<\?xml[^>]*>\s*)?(<!--.*?-->\s*)*<configuration[\s>]", "WYSOKIE", "Plik konfiguracyjny serwera dostępny (web.config)",
+    (["/web.config", "/Web.config"], _web_config, "WYSOKIE", "Plik konfiguracyjny serwera dostępny (web.config)",
      "Konfiguracja IIS/.NET – często zawiera connection stringi do baz danych.", True),
     (["/wp-config.php.bak", "/wp-config.php~", "/wp-config.php.old", "/wp-config.php.save", "/wp-config.php.swp",
       "/wp-config.bak", "/config.php.bak", "/config.php~", "/config.php.old", "/config.inc.php.bak",
@@ -422,7 +498,7 @@ def webconfig_rating(body):
     Groźny jest dopiero wtedy, gdy zawiera hasła, connection stringi lub machineKey."""
     parts = [d for rx, d in WEBCONFIG_PARTS if re.search(rx, body, re.I)]
     has = ("zawiera: " + ", ".join(parts) + ". ") if parts else ""
-    if re.search(r"<machineKey[^>]*(validationKey|decryptionKey)\s*=\s*\"[0-9A-F]{16,}", body, re.I):
+    if re.search(r"<machineKey[^<>]*(validationKey|decryptionKey)\s*=\s*\"[0-9A-F]{16,}", body, re.I):
         return ("KRYTYCZNE", "Plik web.config z kluczem machineKey dostępny z sieci",
                 has + "Znając machineKey, można sfałszować ViewState/ciasteczka aplikacji .NET – to znana droga "
                 "do wykonania kodu na serwerze.")
@@ -438,6 +514,8 @@ def webconfig_rating(body):
 # --- przejście po listowanych katalogach: pełny spis plików, które da się pobrać
 WALK_MAX_DIRS = 150          # maks. liczba katalogów odczytanych przez listowanie (= zapytań)
 WALK_MAX_DEPTH = 6
+WALK_MAX_FILES = 4096
+WALK_MAX_PATH = 1024
 WALK_VERIFY = 12             # ile podejrzanych plików pobrać, żeby potwierdzić treść
 # kategoria -> (waga, opis, regex na ścieżkę)
 FILE_CLASSES = [
@@ -464,50 +542,59 @@ STATIC_EXT = re.compile(r"\.(css|js|map|png|jpe?g|gif|svg|ico|webp|avif|bmp|woff
 
 
 def _listing_links(body):
-    """Linki z wygenerowanej listy katalogu (Apache, nginx, IIS, lighttpd, python), bez sortowania i rodzica."""
-    out = []
-    for href in re.findall(r"""<a\s[^>]*href\s*=\s*["']([^"']+)["']""", body, re.I):
+    """Odnośniki z listingu, bez sortowania i rodzica."""
+    for href in _tag_refs(body, {"a"}):
         if href.startswith(("?", "#", "/?", "mailto:", "javascript:")) or href in ("../", "..", "/"):
             continue
-        out.append(href)
-    return out
+        yield href
 
 
 def walk_listing(base, start_dirs, cancelled=lambda: False):
-    """Chodzi po katalogach z włączonym listowaniem i zbiera wszystkie widoczne pliki.
-    Zwraca (pliki, katalogi, ucięte)."""
-    host = urlsplit(base).netloc
-    queue = [(d if d.endswith("/") else d + "/", 0) for d in start_dirs]
-    seen_dirs, files = set(), []
+    """Zwraca (pliki, katalogi, ucięte). Limity obejmują całą kolejkę."""
+    queue = []
+    scheduled, seen_files, files = set(), set(), []
     truncated = False
-    while queue:
-        if cancelled():
+
+    def enqueue(path, depth):
+        nonlocal truncated
+        if path not in scheduled:
+            if len(scheduled) >= WALK_MAX_DIRS or depth > WALK_MAX_DEPTH:
+                truncated = True
+                return
+            scheduled.add(path)
+            queue.append((path, depth))
+
+    for d in start_dirs:
+        enqueue(d if d.endswith("/") else d + "/", 0)
+    visited = []
+    for d, depth in queue:
+        if cancelled() or net.web_cancelled.get()():
             break
-        d, depth = queue.pop(0)
-        if d in seen_dirs:
-            continue
-        if len(seen_dirs) >= WALK_MAX_DIRS:
-            truncated = True
-            break
-        seen_dirs.add(d)
+        visited.append(d)
         r = raw(base + d, limit=512 * 1024)
         if not r or r["status"] != 200 or not LISTING_RX.search(r["body"]):
             continue
-        for href in _listing_links(r["body"]):
-            u = urlsplit(urljoin(base + d, href))
-            if u.netloc != host:
+        for i, href in enumerate(_listing_links(r["body"])):
+            if i >= WALK_MAX_FILES + WALK_MAX_DIRS:
+                truncated = True
+                break
+            url = net.local_url(base + d, href)
+            if not url:
                 continue
-            path = unquote(u.path)
-            if not path.startswith(d) or path == d:
-                continue                    # link poza bieżący katalog (np. sortowanie, rodzic)
+            path = unquote(urlsplit(url).path)
+            if len(path) > WALK_MAX_PATH:
+                truncated = True
+                continue
+            if not path.startswith(d) or path == d or ".." in path.split("/"):
+                continue
             if path.endswith("/"):
-                if depth + 1 <= WALK_MAX_DEPTH:
-                    queue.append((path, depth + 1))
-                else:
-                    truncated = True
-            elif path not in files:
+                enqueue(path, depth + 1)
+            elif path not in seen_files:
+                seen_files.add(path)
                 files.append(path)
-    return files, sorted(seen_dirs), truncated
+                if len(files) >= WALK_MAX_FILES:
+                    return files, sorted(visited), True
+    return files, sorted(visited), truncated
 
 
 def classify_files(files):
@@ -563,21 +650,27 @@ PRODUCT_CHECKS = {
 }
 
 
-def _dirs_from_page(body, base):
-    host = urlsplit(base).netloc
-    out = []
-    for ref in re.findall(r"""(?:href|src)\s*=\s*["']([^"'#?]+)""", body, re.I):
-        u = urlsplit(ref)
-        if u.scheme and u.netloc and u.netloc != host:
+def _page_paths(body, base, actions=False):
+    for attr in _REF.finditer(body):
+        if not actions and attr[1].lower() == "action":
             continue
-        path = u.path if u.scheme else ref
+        url = net.local_url(base + "/", attr[2])
+        if url:
+            path = urlsplit(url).path
+            if len(path) <= WALK_MAX_PATH:
+                yield path
+
+
+def _dirs_from_page(body, base):
+    out = {}
+    for path in _page_paths(body, base):
         parts = [p for p in path.split("/") if p and p not in (".", "..")]
-        # każdy poziom katalogu z linku: /assets/css/x.css -> assets, assets/css
         for i in range(1, min(len(parts), 3)):
-            d = "/".join(parts[:i])
-            if "." not in parts[i - 1] and d not in out:
-                out.append(d)
-    return out
+            if "." not in parts[i - 1]:
+                out["/".join(parts[:i])] = None
+                if len(out) >= MAX_DIRS:
+                    return list(out)
+    return list(out)
 
 
 def _sev_for_dir(d):
@@ -701,7 +794,7 @@ def check(base_url, products=(), public=False, diag=None, mask=True):
             add(sev, f"Pliki do pobrania przez listowanie katalogów: {label}",
                 f"Plików: {len(fl)}, np.: {shown}. Sprawdzono pobranie: "
                 + (", ".join(readable) if readable else "nie sprawdzano (limit)")
-                + (". Spis może być niepełny – przekroczony limit katalogów lub głębokości." if trunc else "."))
+                + (". Spis może być niepełny – przekroczony limit plików, katalogów, długości ścieżki lub głębokości." if trunc else "."))
         for f in php_src:
             hits.setdefault("Serwer nie wykonuje PHP – kod źródłowy dostępny",
                             ["KRYTYCZNE", "Skrypty PHP są oddawane jako tekst (brak lub wyłączony moduł PHP dla tego "
@@ -744,7 +837,9 @@ def check(base_url, products=(), public=False, diag=None, mask=True):
             n_req += 1
             if not real_file(path, r):
                 continue
-            if rx.startswith("^(PK"):
+            if callable(rx):
+                ok = rx(r["body"])
+            elif rx.startswith("^(PK"):
                 ok = r["data"][:4] == b"PK\x03\x04" or r["data"][:2] == b"\x1f\x8b"
             else:
                 ok = bool(re.search(rx, r["body"], re.I | re.M | re.S))
@@ -754,15 +849,13 @@ def check(base_url, products=(), public=False, diag=None, mask=True):
                     sev, title, why = webconfig_rating(r["body"])
                 hits.setdefault(title, [sev, why, []])[2].append(path)
     # skrypty PHP z linków na stronie: czy serwer w ogóle wykonuje PHP i czy obok leżą ich kopie
-    scripts = []
-    for ref in re.findall(r"""(?:href|src|action)\s*=\s*["']([^"'#?]+\.php)""", main["body"], re.I):
-        u = urlsplit(ref)
-        if u.netloc and u.netloc != urlsplit(base).netloc:
-            continue
-        pth = u.path if u.scheme else ref
-        pth = "/" + pth.lstrip("./").lstrip("/")
-        if pth not in scripts:
-            scripts.append(pth)
+    scripts = {}
+    for path in _page_paths(main["body"], base, actions=True):
+        if path.lower().endswith(".php"):
+            scripts[path] = None
+            if len(scripts) >= MAX_SCRIPT_COPIES:
+                break
+    scripts = list(scripts)
     for pth in (["/index.php"] + scripts)[:MAX_SCRIPT_COPIES + 1]:
         r = raw(base + pth)
         n_req += 1
@@ -850,7 +943,6 @@ PER_ADDRESS = 2          # sites tested at once on one address (many names may s
 def check_hosts(hosts, detections, endpoints_fn, public_fn, cancelled=lambda: False, workers=6, log=None,
                 mask=True):
     """Uruchamia check() dla każdej strony WWW. Zwraca listę znalezisk z ip/hostname/port."""
-    import concurrent.futures as cf
     jobs = []
     for ip, h in hosts.items():
         for port, urls in endpoints_fn(h):
@@ -878,24 +970,19 @@ def check_hosts(hosts, detections, endpoints_fn, public_fn, cancelled=lambda: Fa
 
     def visit(ip, *args):
         with limit[ip]:
-            return check(*args)
+            return [] if cancelled() else check(*args)
 
-    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {}
-        for h, pid, urls, prods, pub in jobs:
-            diag = []
-            futs[ex.submit(visit, h["ip"], urls, prods, pub, diag, mask)] = (h, pid, diag)
-        for fut in cf.as_completed(futs):
-            if cancelled():
-                ex.shutdown(wait=False, cancel_futures=True)
-                break
-            h, pid, diag = futs[fut]
-            try:
-                for f in fut.result():
-                    out.append(dict(f, ip=h["ip"], hostname=h.get("hostname", ""), port=pid))
-            except Exception as e:  # noqa: BLE001
-                diag.append(f"błąd: {e}")
-            if log:
-                for line in diag:
-                    log(f"  [ekspozycja] {line}")
+    diags = [[] for _ in jobs]
+    tasks = [(h["ip"], visit, (h["ip"], urls, prods, pub, diags[i], mask))
+             for i, (h, pid, urls, prods, pub) in enumerate(jobs)]
+    for i, fut in net.completed_jobs(tasks, workers, cancelled):
+        h, pid, *_ = jobs[i]
+        try:
+            for f in fut.result():
+                out.append(dict(f, ip=h["ip"], hostname=h.get("hostname", ""), port=pid))
+        except Exception as e:  # noqa: BLE001
+            diags[i].append(f"błąd: {e}")
+        if log:
+            for line in diags[i]:
+                log(f"  [ekspozycja] {line}")
     return out
