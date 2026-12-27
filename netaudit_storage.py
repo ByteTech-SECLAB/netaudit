@@ -85,12 +85,25 @@ def writer(path, private_parent=True):
 @contextmanager
 def reader(parent_fd, name):
     """Reject links, devices and FIFOs in imported history. Repair older permissions."""
+    if name in ("", ".", "..") or os.path.basename(name) != name:
+        raise ValueError("Niepoprawna nazwa pliku")
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
-    with os.fdopen(fd, encoding="utf-8") as fh:
+    try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise PermissionError("Niepoprawny plik danych")
         _secure(fd, 0o600)
+        with os.fdopen(fd, encoding="utf-8", closefd=False) as fh:
+            yield fh
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def read_private(path):
+    """Read an existing artifact inside a dedicated NetAudit directory."""
+    parent, name = os.path.split(path)
+    with directory(parent, create=False) as fd, reader(fd, name) as fh:
         yield fh
 
 

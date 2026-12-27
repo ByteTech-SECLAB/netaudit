@@ -426,7 +426,7 @@ def dangling_findings(domain, rows):
 def remember(path, result):
     """Marks names that were not there before ("first", "new") and stores the list in a local file."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        with storage.read_private(path) as fh:
             store = json.load(fh)
     except (OSError, ValueError):
         store = {}

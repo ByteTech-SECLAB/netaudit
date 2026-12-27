@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -182,10 +183,15 @@ class ScanLock:
     def __init__(self, wait=True):
         with storage.directory(CFG["data"]) as fd:
             lock = os.open("scan.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=fd)
-            self.fh = os.fdopen(lock, "r+")
-            if os.fstat(lock).st_nlink != 1 or os.fstat(lock).st_uid != os.geteuid():
-                self.fh.close()
-                raise PermissionError("Niepoprawny plik danych")
+            try:
+                info = os.fstat(lock)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+                    raise PermissionError("Niepoprawny plik danych")
+                os.fchmod(lock, 0o600)
+                self.fh = os.fdopen(lock, "r+")
+            except BaseException:
+                os.close(lock)
+                raise
         self.wait = wait
 
     def __enter__(self):
@@ -193,6 +199,7 @@ class ScanLock:
             fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if not self.wait:
+                self.fh.close()
                 raise SystemExit(T("[!] Trwa inny skan – kończę (--no-wait)."))
             out(f"[{stamp()}] Trwa inny skan – czekam, aż się skończy…")
             fcntl.flock(self.fh, fcntl.LOCK_EX)
@@ -295,12 +302,21 @@ def write_reports(scan, scans=None, dest=None):
                 raise PermissionError("Wybierz prywatny katalog raportu (0700)")
     else:
         root = CFG["reports"]
-        if os.path.basename(root) == "reports":
-            storage.private_dir(root)
         profile = os.path.join(root, slug(scan.get("name") or "_".join(scan["targets"])))
+        suffixes = (".html", ".json", ".txt")
+        if root == os.path.join(core.DATA_DIR, "reports"):
+            storage.private_dir(core.DATA_DIR)
+            storage.secure_tree(root, depth=2, suffixes=suffixes)
+        else:
+            # Nie zmieniaj praw do całego udziału wskazanego w konfiguracji.
+            with storage.directory(root, private=False) as fd:
+                info = os.fstat(fd)
+                if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+                    raise PermissionError("Wybierz prywatny katalog raportu (0700)")
+            storage.secure_tree(profile, depth=1, suffixes=suffixes)
         stamp = dt.datetime.fromisoformat(scan["started"]).strftime("%Y-%m-%d_%H%M%S")
         base = os.path.join(profile, stamp)
-        storage.secure_tree(profile, depth=1, suffixes=(".html", ".json", ".txt"))
+        storage.private_dir(profile)
         storage.private_dir(base)
     hosts = {h["ip"]: h for h in scan["hosts"]}
     meta = core.report_meta(scan, scans)
@@ -448,7 +464,7 @@ def cmd_scan(a):
         scans = core.list_scans()
         base, paths, ch, summary = write_reports(scan, scans)
         removed = prune(scan["target_key"], int(a.keep if a.keep is not None else CFG.get("keep") or 0))
-    with open(summary, encoding="utf-8") as fh:
+    with storage.read_private(summary) as fh:
         print(fh.read(), end="")
     if removed:
         out(f"Usunięto starsze skany z historii: {removed}")
@@ -647,7 +663,7 @@ def cmd_report(a):
     if not s:
         raise SystemExit(T(f"[!] Nie ma skanu {V(a.scan_id)}. Lista: netaudit-server history"))
     base, paths, ch, summary = write_reports(s, scans, dest=a.out)
-    with open(summary, encoding="utf-8") as fh:
+    with storage.read_private(summary) as fh:
         print(fh.read(), end="")
     return 0
 
@@ -906,7 +922,10 @@ def main():
         return 0
     if a.cmd == "schedule" and a.action in ("set", "remove") and not a.profile:
         ap.error(T("podaj profil"))
-    return a.fn(a)
+    try:
+        return a.fn(a)
+    except (OSError, ValueError) as e:
+        raise SystemExit("[!] " + T(str(e))) from None
 
 
 if __name__ == "__main__":

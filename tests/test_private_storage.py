@@ -190,3 +190,92 @@ def test_masked_comparison_does_not_copy_old_evidence(data, old_mask):
     for path in [Path(folder) / "scan.json", Path(summary), data / "scans" / "next-scan.json", *map(Path, paths)]:
         assert "old-private" not in path.read_text()
     assert "old-private" in core.load_scan("test-1")["findings"][0]["detail"]
+
+
+def test_migrate_other_retained_report_directories(data):
+    other = data / "reports" / "Other" / "2025-01-02_030000"
+    other.mkdir(parents=True)
+    (other / "scan.json").write_text("{}")
+    (other / "scan.json").chmod(0o644)
+    for path in (data, other.parent.parent, other.parent, other):
+        path.chmod(0o755)
+    srv.write_reports(SCAN, [SCAN])
+    for path in (data, other.parent.parent, other.parent, other):
+        assert mode(path) == 0o700
+    assert mode(other / "scan.json") == 0o600
+
+
+@pytest.mark.parametrize("kind", ["file", "dir", "symlink", "fifo", "hardlink"])
+def test_profile_reads_refuse_untrusted_files(data, kind):
+    data.mkdir()
+    original = data.parent / "other.json"
+    original.write_text('[{"name":"other"}]')
+    original.chmod(0o644)
+    file = data / "profiles.json"
+    if kind == "file":
+        file.write_text('[{"name":"local"}]')
+        file.chmod(0o644)
+    elif kind == "dir":
+        file.mkdir()
+    elif kind == "symlink":
+        file.symlink_to(original)
+    elif kind == "fifo":
+        os.mkfifo(file)
+    else:
+        os.link(original, file)
+    profiles = core.load_profiles()
+    if kind == "file":
+        assert profiles == [{"name": "local"}]
+        assert mode(file) == 0o600
+    else:
+        assert profiles == []
+    assert mode(original) == 0o644
+
+
+def test_scan_lock_rejects_non_files_and_leaves_link_target_intact(data, monkeypatch):
+    monkeypatch.setitem(srv.CFG, "data", str(data))
+    data.mkdir()
+    file = data / "scan.lock"
+    original = data.parent / "untouched"
+    original.write_text("unchanged")
+    file.symlink_to(original)
+    with pytest.raises(OSError):
+        with srv.ScanLock():
+            pytest.fail("unexpected acquired lock")
+    assert original.read_text() == "unchanged"
+    file.unlink()
+    os.mkfifo(file)
+    with pytest.raises(OSError):
+        srv.ScanLock()
+    file.unlink()
+    with srv.ScanLock():
+        assert file.read_text() == str(os.getpid())
+        assert mode(file) == 0o600
+        with pytest.raises(SystemExit):
+            with srv.ScanLock(wait=False):
+                pytest.fail("unexpected concurrent acquisition")
+
+
+def test_report_cli_explicit_directory(data):
+    import subprocess
+    import sys
+
+    core.save_scan(SCAN)
+    dest = data.parent / "out"
+    cmd = [sys.executable, srv.__file__, "--config", str(data / "none.json"), "--lang", "en", "--data", str(data),
+           "report", SCAN["id"], "--out", str(dest)]
+    dest.mkdir()
+    dest.chmod(0o755)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    assert result.returncode != 0 and "private report directory" in result.stderr and "Traceback" not in result.stderr
+    assert mode(dest) == 0o755 and not list(dest.iterdir())
+    dest.chmod(0o700)
+    original = data.parent / "original"
+    original.write_text("unchanged")
+    (dest / "scan.json").symlink_to(original)
+    subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=True, umask=0o022)
+    assert original.read_text() == "unchanged"
+    assert not (dest / "scan.json").is_symlink()
+    assert json.loads((dest / "scan.json").read_text()) == SCAN
+    assert len(list(dest.glob("*.html"))) == 1
+    assert all(mode(p) == 0o600 for p in dest.iterdir())

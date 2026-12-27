@@ -47,6 +47,11 @@ else
   m "Instalacja NetAudit $NEW_VER" "Installing NetAudit $NEW_VER"
 fi
 
+if [[ -L "$HOME/.local/share/netaudit" ]]; then
+  m "Katalog danych NetAudit nie może być dowiązaniem." "The NetAudit data directory cannot be a symlink."
+  exit 1
+fi
+install -d -m 700 "$HOME/.local/share/netaudit"
 mkdir -p "$DEST" "$(dirname "$DESKTOP")"
 cp "$SRC"/netaudit*.py "$SRC/lang_en.json" "$SRC/VERSION" "$SRC/CHANGELOG.md" "$SRC/CHANGELOG.en.md" \
    "$SRC/LICENSE" "$SRC/TRADEMARKS.md" \

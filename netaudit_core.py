@@ -194,7 +194,7 @@ def compare_with_previous(scan):
 
 def load_settings():
     try:
-        with open(SETTINGS, encoding="utf-8") as fh:
+        with storage.read_private(SETTINGS) as fh:
             return json.load(fh)
     except Exception:
         return {}
@@ -237,7 +237,7 @@ MAX_TARGETS = 256
 
 def load_profiles():
     try:
-        with open(PROFILES, encoding="utf-8") as fh:
+        with storage.read_private(PROFILES) as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return []
