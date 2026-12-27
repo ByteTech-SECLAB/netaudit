@@ -8,6 +8,19 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ## [Unreleased]
 
+### Bezpieczeństwo
+
+- Program maskuje hasła, klucze i dane logowania w adresach przed skróceniem dowodów. Przy włączonym maskowaniu pomija wartości wydobyte przez Nuclei oraz szczegóły rozwiązanych problemów z poprzednich skanów.
+- Katalogi danych są prywatne (`0700`), a historia i raporty mają uprawnienia `0600`. Zapis chroni przed podmianą plików przez dowiązania. Usuwanie starych skanów sprawdza identyfikatory i ogranicza się do historii i danych surowych.
+- Wbudowane testy WWW sprawdzają protokół, host i port przekierowań oraz skryptów. Testy poczty i DNS respektują wykluczenia i pomijają niepubliczne adresy spoza celów skanu.
+- Instalator i aplikacja mogą nadawać uprawnienia tylko chronionemu programowi `/usr/bin/nmap`. Import profili i harmonogram systemd sprawdzają identyfikatory i nazwy.
+
+### Naprawiono
+
+- Wolne odpowiedzi HTTP i SMTP mają łączny limit czasu. Analiza dużych lub uszkodzonych stron, skryptów i list katalogów ma ograniczenia rozmiaru i liczby elementów.
+- Niepoprawne wersje produktów i bibliotek, kodowania znaków, odnośniki oraz błędne odpowiedzi InternetDB nie przerywają zapisu pozostałych wyników.
+- Aktualizacja bazy ogranicza rozmiar danych podczas pobierania i rozpakowywania plików NVD, KEV, EPSS i dat końca wsparcia.
+
 ## [0.27.1] - 2026-12-24
 
 **Czytelniejsza nazwa opcji o nowych subdomenach.**

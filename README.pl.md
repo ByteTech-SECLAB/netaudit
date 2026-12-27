@@ -89,6 +89,15 @@ Historia skanów zostaje.
 `$XDG_DATA_HOME/netaudit` – desktop: `~/.local/share/netaudit`, serwer: `/var/lib/netaudit`.
 Podkatalogi: `scans/` (historia, JSON), `raw/` (surowe logi nmapa), `reports/` (serwer) oraz `profiles.json` i `settings.json`.
 
+NetAudit przechowuje historię i raporty w prywatnych katalogach (`0700`). Pliki wyników mają uprawnienia `0600`.
+Dane surowe narzędzi zewnętrznych w `raw/` mogą zawierać hasła i klucze nawet przy włączonym maskowaniu dowodów.
+Sprawdź starsze raporty i ich kopie przed udostępnieniem. Aktualizacja zachowuje ich treść.
+
+Wbudowane testy WWW pobierają skrypty i podążają za przekierowaniami tylko w obrębie tego samego protokołu, hosta i portu.
+Testy SMTP, transferu strefy i rekursji DNS wymagają jawnego wskazania niepublicznych adresów IP lub sieci w celach skanu.
+Wykluczenia mają pierwszeństwo. Aplikacja i instalator nadają uprawnienia wyłącznie systemowej kopii `/usr/bin/nmap`,
+jeśli plik i katalogi należą do roota i tylko właściciel może je zmieniać.
+
 ## Rozwój
 
 Kod to na razie płaski zestaw modułów (refaktor na pakiet jest zaplanowany).
@@ -97,6 +106,8 @@ Kod to na razie płaski zestaw modułów (refaktor na pakiet jest zaplanowany).
 |---|---|
 | `netaudit.py` | Silnik / CLI: parsowanie XML nmapa, reguły i wagi, kontekst skanu |
 | `netaudit_core.py` | Wspólny silnik skanu bez GUI: zadania, historia, profile, porównania |
+| `netaudit_net.py` | Ograniczenia adresów i przekierowań, limity czasu odpowiedzi |
+| `netaudit_storage.py` | Prywatne pliki, zapis raportów i usuwanie historii |
 | `netaudit_gui.py` | Aplikacja GTK |
 | `netaudit_server.py` | Edycja serwerowa (scan, profile, historia, raport, harmonogram…) |
 | `netaudit_cvedb.py` | Lokalna baza CVE (SQLite) |
@@ -113,7 +124,7 @@ Kod to na razie płaski zestaw modułów (refaktor na pakiet jest zaplanowany).
 Sprawdzenie lokalne:
 
 ```
-python3 -m pip install pytest ruff
+python3 -m pip install pytest dnspython ruff
 ruff check .
 python3 -m pytest
 ```

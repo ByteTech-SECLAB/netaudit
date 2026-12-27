@@ -33,6 +33,9 @@ Scans need root (UDP for SNMP/IPMI and OS detection), so run the commands with `
 3. **Test scan:** `sudo netaudit-server scan --profile "Public servers"`
 4. **Schedule:** `sudo netaudit-server schedule set "Public servers" weekly`
 
+Import only trusted profiles. Each name must be nonempty, fit on one line and have no trailing `\`.
+IDs accept 1 to 200 ASCII letters, digits, hyphens and underscores. NetAudit checks these fields again when scheduling a scan.
+
 ## Commands
 
 | Command | What it does |
@@ -44,7 +47,7 @@ Scans need root (UDP for SNMP/IPMI and OS detection), so run the commands with `
 | `profile-import FILE` | import profiles (merges by name/ID; `--replace` replaces all) |
 | `profile-delete NAME` | deletes a profile and its schedule |
 | `history [-p NAME]` | scan history |
-| `report ID` | recreates the report of a scan from history |
+| `report ID [--out DIRECTORY]` | recreate the report of a scan from history |
 | `subdomains DOMAIN` | list of subdomains: where they point and whose servers they are (no scanning) |
 | `update-db` | updates the local CVE / KEV / end-of-support database |
 | `schedule list` / `set NAME WHEN` / `remove NAME` | schedule (systemd) |
@@ -62,6 +65,10 @@ Scans need root (UDP for SNMP/IPMI and OS detection), so run the commands with `
 - `--full-tests TARGET…`: testssl and nuclei only for these targets; the others get the basic TLS test;
 - `--subdomains DOMAIN…`: also check subdomains, report new and abandoned ones (new ones are not scanned); `--subdomains-ct` additionally asks crt.sh, which will see the domain name;
 - `-v`: full nmap log on screen.
+
+Built-in web checks reject redirects and scripts that change the scheme, host or port.
+For non-public MX and NS destinations, SMTP, zone transfer and DNS recursion checks require an explicit IP address or network in the scan targets. Exclusions take priority.
+A domain name or the `--own` list alone does not authorize connections to internal networks. The standalone `subdomains` command skips non-public name servers for zone transfers.
 
 `subdomains` options:
 - `--own ADDRESS…`: IP addresses and networks of your servers, e.g. `203.0.113.0/28`; remembered for later runs;
@@ -116,7 +123,12 @@ Scan logs: `journalctl -u 'netaudit-scan@*'`. The full nmap log is in `/var/lib/
 
 The same text goes to the log (journal).
 
-Files from `scan.json` (or from `/var/lib/netaudit/scans/`) can be copied to `~/.local/share/netaudit/scans/` on the computer with the app. They then show up in its history and host reports.
+Data, profile report and scan directories use `0700` permissions. History and report files use `0600`.
+The `report ID --out DIRECTORY` command creates a private directory. An existing directory must be owned by the account running NetAudit and have `0700` permissions. Directory paths must be free of symbolic links.
+
+To move a scan to the desktop app, copy the file from `/var/lib/netaudit/scans/` to the app user's `~/.local/share/netaudit/scans/` directory and keep the `<id>.json` filename. If copying `scan.json` from a report, rename the copy using the `id` field. The desktop user should own the file.
+
+With masking enabled, the list of resolved findings refers to the previous scan for details. Raw tool output in `raw/`, including Nuclei results, can still contain secrets. NetAudit tightens permissions on older files as it accesses data and writes reports. Review older scans, backups and exports before sharing them.
 
 ## Configuration – `/etc/netaudit/server.json`
 
@@ -133,7 +145,7 @@ Files from `scan.json` (or from `/var/lib/netaudit/scans/`) can be copied to `~/
 
 - `lang`: language of reports and messages: `pl`, `en` or `en,pl` (report in both languages; the first one sets file names);
 - `keep`: how many scans of the same targets to keep (0 = all; reports in `reports` are kept);
-- `reports`: may point to a network share (e.g. mounted NFS/SMB);
+- `reports` can point to a network share with Unix permissions and atomic renames. The share directory must be owned by root or the scanning account and disallow writes by the group and others. Share reviewed copies only with the intended recipients.
 - `hook`: a command run after a scan **when something changed** (with `hook_always: true` – after every scan).
 
 ### Notifications (hook)
