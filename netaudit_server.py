@@ -128,7 +128,8 @@ def find_profile(key):
     profs = core.load_profiles()
     k = key.lower()
     for p in profs:
-        if p.get("id") == key or p.get("name", "").lower() == k or slug(p.get("name", "")).lower() == k:
+        name = p.get("name", "")
+        if p.get("id") == key or (isinstance(name, str) and (name.lower() == k or slug(name).lower() == k)):
             return p
     return None
 
@@ -482,6 +483,7 @@ def save_domain_profile(a, res):
         unknown = core.unknown_full_names(params)
         if unknown:
             raise ValueError(f"Pełne testy: „{V(unknown[0])}” nie ma na liście celów.")
+    _check_profile_name(a.save_profile)
     core.save_profiles([*core.load_profiles(), {"id": uuid.uuid4().hex[:10], "name": a.save_profile, "category": "",
                                                 "params": params}])
     addrs = {ip for r in res["rows"] if r["status"] == "own" for ip in r["addrs"]}
@@ -561,6 +563,22 @@ def cmd_profile_show(a):
     return 0
 
 
+def _check_profile_id(pid):
+    if not storage.valid_id(pid):
+        raise SystemExit(T("[!] Profil ma niepoprawny identyfikator – zaimportuj go ponownie."))
+
+
+def _unit_line(value):
+    # Końcowy ukośnik łączy dwie linie w pliku jednostki systemd.
+    return (isinstance(value, str) and value.isprintable() and value.strip()
+            and not value.rstrip().endswith("\\"))
+
+
+def _check_profile_name(name):
+    if not _unit_line(name):
+        raise SystemExit(T("[!] Niepoprawna nazwa profilu. Podaj nazwę w jednym wierszu."))
+
+
 def cmd_profile_import(a):
     try:
         with open(a.file, encoding="utf-8") as fh:
@@ -571,11 +589,18 @@ def cmd_profile_import(a):
     cur = [] if a.replace else core.load_profiles()
     n_new = n_upd = 0
     for it in items:
+        if not isinstance(it, dict):
+            raise SystemExit(T("[!] Niepoprawny format profilu."))
         if "params" not in it:                       # sam słownik parametrów (np. z eksportu skanu)
-            it = {"name": it.get("name") or " ".join(it.get("targets", [])), "params": it}
-        if not it.get("name"):
-            continue
+            targets = it.get("targets", [])
+            if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
+                raise SystemExit(T("[!] Niepoprawny format profilu."))
+            it = {"name": it.get("name") or " ".join(targets), "params": it}
+        if not isinstance(it["params"], dict) or not isinstance(it.get("category", ""), str):
+            raise SystemExit(T("[!] Niepoprawny format profilu."))
+        _check_profile_name(it.get("name"))
         it.setdefault("id", uuid.uuid4().hex[:10])
+        _check_profile_id(it["id"])
         it.setdefault("category", "")
         ex = next((p for p in cur if p.get("id") == it["id"] or p["name"].lower() == it["name"].lower()), None)
         if ex:
@@ -671,6 +696,7 @@ def cmd_status(a):
 # Harmonogram (systemd)
 # ---------------------------------------------------------------------------
 def _unit(pid):
+    _check_profile_id(pid)
     return f"netaudit-scan@{pid}.timer"
 
 
@@ -680,8 +706,8 @@ def scheduled():
     if not os.path.isdir(UNIT_DIR):
         return res
     for fn in os.listdir(UNIT_DIR):
-        m = re.match(r"^netaudit-scan@([\w-]+)\.timer$", fn)
-        if not m:
+        m = re.fullmatch(r"netaudit-scan@(.+)\.timer", fn)
+        if not m or not storage.valid_id(m.group(1)):
             continue
         cal = ""
         try:
@@ -730,27 +756,30 @@ def cmd_schedule(a):
     p = find_profile(a.profile or "")
     if not p:
         raise SystemExit(T(f"[!] Nie ma profilu „{V(a.profile)}”."))
-    if not re.match(r"^[\w-]+$", p.get("id", "")):
-        raise SystemExit(T("[!] Profil ma niepoprawny identyfikator – zaimportuj go ponownie."))
+    _check_profile_id(p.get("id"))
     if a.action == "remove":
         schedule_remove(p)
         out(f"Usunięto harmonogram profilu: {V(p['name'])}")
         return 0
-    _need_root()
+    _check_profile_name(p.get("name"))
+    name = p["name"].replace("%", "%%")   # literalny znak procentu w Description=
     cal = a.calendar
+    if not _unit_line(cal) or "%" in cal:
+        raise SystemExit(T("[!] Niepoprawny termin harmonogramu."))
+    _need_root()
     aliases = {"codziennie": "*-*-* 02:30", "daily": "*-*-* 02:30",
                "tydzien": "Sun *-*-* 03:00", "tydzień": "Sun *-*-* 03:00", "weekly": "Sun *-*-* 03:00",
                "miesiac": "*-*-01 03:30", "miesiąc": "*-*-01 03:30", "monthly": "*-*-01 03:30"}
     cal = aliases.get(cal.lower(), cal)
     if shutil.which("systemd-analyze"):
-        r = subprocess.run(["systemd-analyze", "calendar", cal], capture_output=True, text=True)
+        r = subprocess.run(["systemd-analyze", "calendar", "--", cal], capture_output=True, text=True)
         if r.returncode:
             raise SystemExit(T(f"[!] Niepoprawny termin „{V(cal)}”. Przykłady: \"*-*-* 02:30\" (codziennie), "
                                f"\"Mon *-*-* 03:00\" (poniedziałki), \"*-*-01 04:00\" (1. dzień miesiąca)."))
-    unit = (f"[Unit]\nDescription=NetAudit – harmonogram skanu: {p['name']}\n\n"
+    unit = (f"[Unit]\nDescription=NetAudit – harmonogram skanu: {name}\n\n"
             f"[Timer]\nOnCalendar={cal}\nPersistent=true\nRandomizedDelaySec={int(a.random_delay)}\n"
             f"Unit=netaudit-scan@{p['id']}.service\n\n[Install]\nWantedBy=timers.target\n")
-    with open(os.path.join(UNIT_DIR, _unit(p["id"])), "w", encoding="utf-8") as fh:
+    with storage.writer(os.path.join(UNIT_DIR, _unit(p["id"])), private_parent=False) as fh:
         fh.write(unit)
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "enable", "--now", _unit(p["id"])], check=True, capture_output=True)

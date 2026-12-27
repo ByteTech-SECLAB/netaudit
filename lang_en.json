@@ -1,4 +1,7 @@
 {
+"[!] Niepoprawna nazwa profilu. Podaj nazwę w jednym wierszu.": "[!] Invalid profile name. Enter a name on a single line.",
+"[!] Niepoprawny format profilu.": "[!] Invalid profile format.",
+"[!] Niepoprawny termin harmonogramu.": "[!] Invalid schedule.",
 "Uprawnienia można nadać tylko zaufanemu programowi /usr/bin/nmap. Sprawdź instalację i PATH.": "Only a trusted /usr/bin/nmap can be granted permissions. Check the installation and PATH.",
 "Nie udało się nadać uprawnień systemowemu programowi nmap.": "Could not grant permissions to the system copy of nmap.",
 "\nPierwszy skan tych adresów – kolejne będą z nim porównywane.": "\nFirst scan of these addresses – later scans will be compared with it.",
