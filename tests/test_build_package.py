@@ -71,3 +71,22 @@ def test_zip_layout(tmp_path):
         assert not any("/tests/" in n or "/.github/" in n for n in names)
         mode = zf.getinfo("netaudit/install.sh").external_attr >> 16
         assert mode & stat.S_IXUSR
+
+
+def test_server_starts_with_only_the_installed_modules(tmp_path):
+    """The server installer lists module names explicitly. Exercise that set in isolation."""
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import sys
+
+    root = Path(ROOT)
+    installer = (root / "install-server.sh").read_text()
+    modules = set(re.findall(r"\bnetaudit\w*\.py\b", installer))
+    assert {"netaudit_net.py", "netaudit_storage.py", "netaudit_server.py"} <= modules
+    for name in [*modules, "lang_en.json", "VERSION"]:
+        shutil.copyfile(root / name, tmp_path / name)
+    result = subprocess.run([sys.executable, "-I", "netaudit_server.py", "--config", "none.json",
+                             "--data", str(tmp_path / "netaudit"), "--lang", "en", "history"],
+                            cwd=tmp_path, check=True, capture_output=True, text=True, timeout=20)
+    assert "History is empty" in result.stdout

@@ -298,7 +298,8 @@ def write_reports(scan, scans=None, dest=None):
         # --out może wskazywać istniejący katalog użytkownika. Nie zmieniaj jego uprawnień.
         base = os.path.abspath(dest)
         with storage.directory(base, private=False) as fd:
-            if os.fstat(fd).st_mode & 0o077 or os.fstat(fd).st_uid != os.geteuid():
+            info = os.fstat(fd)
+            if stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
                 raise PermissionError("Wybierz prywatny katalog raportu (0700)")
     else:
         root = CFG["reports"]

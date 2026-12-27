@@ -279,3 +279,30 @@ def test_report_cli_explicit_directory(data):
     assert json.loads((dest / "scan.json").read_text()) == SCAN
     assert len(list(dest.glob("*.html"))) == 1
     assert all(mode(p) == 0o600 for p in dest.iterdir())
+
+
+def test_explicit_report_directory_keeps_its_read_only_mode(tmp_path):
+    folder = tmp_path / "read-only"
+    folder.mkdir()
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            srv.write_reports(SCAN, [SCAN], dest=folder)
+        assert not list(folder.iterdir()) and mode(folder) == 0o500
+    finally:
+        folder.chmod(0o700)
+
+
+def test_custom_report_root_cannot_be_replaced_by_other_users(data, monkeypatch):
+    folder = data.parent / "custom"
+    folder.mkdir()
+    monkeypatch.setitem(srv.CFG, "reports", str(folder))
+    folder.chmod(0o775)
+    with pytest.raises(PermissionError):
+        srv.write_reports(SCAN, [SCAN])
+    assert not list(folder.iterdir()) and mode(folder) == 0o775
+    folder.chmod(0o755)
+    base, paths, _, _ = srv.write_reports(SCAN, [SCAN])
+    assert mode(folder) == 0o755
+    assert mode(Path(base)) == mode(Path(base).parent) == 0o700
+    assert all(mode(Path(path)) == 0o600 for path in paths)
