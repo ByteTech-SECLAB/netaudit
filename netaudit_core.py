@@ -524,6 +524,10 @@ class ScanJob(threading.Thread):
         """Other names on an already scanned address: only its web and TLS ports, asked by name."""
         for i, (first, others, v6) in enumerate(self.groups, 1):
             host = next((h for h in hosts.values() if h.get("target_name") == first and is_v6(h["ip"]) == v6), None)
+            if host:
+                others = [name for name in others if not self.scope.excluded(host["ip"], name)]
+                if not others:
+                    continue
             ports = sorted({p for p, _ in fp.endpoints(host)} | set(ext.tls_endpoints(host))) if host else []
             if not ports:
                 self._log("Bez otwartych portów WWW i TLS, więc nie ma czego sprawdzać osobno dla nazw: "
@@ -682,7 +686,7 @@ class ScanJob(threading.Thread):
             extra_jobs = []
             testssl = p.get("tls") == "testssl" and ext.testssl_path()
             nuclei = p.get("nuclei", "off") != "off" and ext.nuclei_path()
-            full = {k: h for k, h in views.items() if wants_full_tests(p, h)}
+            full = {k: h for k, h in web.items() if wants_full_tests(p, h)}
             if (testssl or nuclei) and p.get("full_names") is not None:
                 self._log("Pełne testy (testssl, nuclei) tylko dla wybranych: " + (", ".join(p["full_names"]) or "–"))
                 seen = {(h.get("target_name") or "").lower() for h in full.values()} | {h["ip"] for h in full.values()}

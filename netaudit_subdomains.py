@@ -132,6 +132,7 @@ def names_from_axfr(domain, res, log, axfr=md.axfr_test, scope=net.DEFAULT_SCOPE
     except md.DNSError as e:
         log(f"Transfer strefy: błąd DNS ({NT(str(e))})")
         return []
+    skipped = False
     for host in servers[:6]:
         try:
             ips = res.a(host)
@@ -139,13 +140,16 @@ def names_from_axfr(domain, res, log, axfr=md.axfr_test, scope=net.DEFAULT_SCOPE
             continue
         for ip in ips[:2]:
             if not scope.allows_dns(ip, host):
+                skipped = True
+                log(f"Pominięto adres spoza zakresu skanu: {NT(host)} ({NT(ip)})")
                 continue
             r = axfr(ip, domain)
             if r["status"] == "allowed":
                 log(f"Transfer strefy: serwer {NT(host)} oddał całą strefę. To błąd konfiguracji, "
                     "szczegóły pokaże moduł „Poczta i DNS domeny”.")
                 return r["names"]
-    log("Transfer strefy: serwery nazw go nie udostępniają (tak powinno być).")
+    if not skipped:
+        log("Transfer strefy: serwery nazw go nie udostępniają (tak powinno być).")
     return []
 
 

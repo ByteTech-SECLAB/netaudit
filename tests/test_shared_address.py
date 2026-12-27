@@ -193,3 +193,15 @@ def test_whole_scan_checks_both_names(monkeypatch, tmp_path, web, second_run_fai
     assert leaks and {(f["hostname"], f.get("site")) for f in leaks} == {("b.example.com", "b.example.com")}
     html = rep.build_html(scan["findings"], scan["hosts"], {"date": scan["date"], "targets": scan["targets"]})
     assert "a.example.com, b.example.com" in html
+
+
+@pytest.mark.parametrize("excluded", ["b.example.com", "192.0.2.0/24"])
+def test_secondary_sites_obey_exclusions(excluded, monkeypatch):
+    job = core.ScanJob(dict(PARAMS, targets=["a.example.com", "b.example.com"], exclude=[excluded]),
+                       False, lambda *_: None, lambda *_: None, lambda *_: None)
+    job.groups = [("a.example.com", ["b.example.com"], False)]
+    monkeypatch.setattr(job, "_exec", lambda *a: pytest.fail("request for excluded site"))
+    host = {"ip": "192.0.2.1", "target_name": "a.example.com",
+            "ports": [{"port": 80, "proto": "tcp", "name": "http"}]}
+    job._scan_sites({host["ip"]: host})
+    assert not host.get("sites")

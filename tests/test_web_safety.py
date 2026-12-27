@@ -13,7 +13,7 @@ def web_server(monkeypatch):
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     servers = []
 
-    def start(routes):
+    def start(routes, tls=None):
         seen = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -35,9 +35,12 @@ def web_server(monkeypatch):
                 pass
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls:
+            srv.socket = tls.wrap_socket(srv.socket, server_side=True)
         servers.append(srv)
         threading.Thread(target=srv.serve_forever, args=(.02,), daemon=True).start()
-        return f"http://127.0.0.1:{srv.server_port}", seen
+        scheme = "https" if tls else "http"
+        return f"{scheme}://127.0.0.1:{srv.server_port}", seen
 
     yield start
     for srv in servers:
@@ -199,3 +202,43 @@ def test_large_malformed_responses(monkeypatch):
         assert ex.check(base) == []
     [lib] = ex.detect_js_libs([("/", "angular.version = {full: '1.6.1'}")])
     assert lib["version"] == "1.6.1"
+
+
+@pytest.mark.parametrize("https", [False, True])
+def test_direct_requests_keep_scanned_ip_across_redirects(web_server, tmp_path, monkeypatch, https):
+    import socket
+    import ssl
+    import shutil
+    import subprocess
+
+    tls = None
+    if https:
+        openssl = shutil.which("openssl")
+        if not openssl:
+            pytest.skip("local HTTPS test needs openssl")
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        key, cert = tmp_path / "key", tmp_path / "cert"
+        subprocess.run([openssl, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-keyout", key,
+                        "-out", cert, "-days", "1", "-subj", "/CN=app.example.com"],
+                       check=True, capture_output=True, timeout=15)
+        tls.load_cert_chain(cert, key)
+    base, seen = web_server({
+        "/": (302, {"Location": "/ok"}, b""),
+        "/ok": (200, {}, b"<title>Apache Tomcat</title>Apache Tomcat"),
+    }, tls)
+    monkeypatch.setenv("no_proxy", "app.example.com")
+    getaddrinfo = socket.getaddrinfo
+    addresses = []
+
+    def local_only(host, *args, **kwargs):
+        addresses.append(host)
+        assert host == "127.0.0.1"
+        return getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", local_only)
+    url = base.replace("127.0.0.1", "app.example.com")
+    hosts = {"one": {"ip": "127.0.0.1", "ports": []}}
+    result = fp.fingerprint_hosts(hosts, lambda h: [(80, [url])])
+    assert result["one"][0]["rule"] == "tomcat"
+    assert seen[:2] == ["/", "/ok"]
+    assert addresses and set(addresses) == {"127.0.0.1"}

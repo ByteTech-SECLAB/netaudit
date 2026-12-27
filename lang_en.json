@@ -1,4 +1,5 @@
 {
+"Pominięto adres spoza zakresu skanu: ": "Skipped an address outside the scan scope: ",
 "Nieprawidłowy właściciel danych": "Invalid data owner",
 "Nie można ustawić prywatnych uprawnień": "Cannot set private permissions",
 "Niepoprawny katalog danych": "Invalid data directory",

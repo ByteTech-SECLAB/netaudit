@@ -31,11 +31,15 @@ class ScanScope:
         self.denied = tuple(_networks(exclude))
         self.names = {name.lower().rstrip(".") for name in exclude}
 
+    @staticmethod
+    def _in(addr, networks):
+        mapped = getattr(addr, "ipv4_mapped", None)
+        return any(addr in net or (mapped is not None and mapped in net) for net in networks)
+
     def excluded(self, ip, name=""):
         if (name or "").lower().rstrip(".") in self.names:
             return True
-        addr = ipaddress.ip_address(ip)
-        return any(addr in net for net in self.denied)
+        return self._in(ipaddress.ip_address(ip), self.denied)
 
     def allows_dns(self, ip, name=""):
         if not isinstance(ip, str):
@@ -44,9 +48,12 @@ class ScanScope:
             addr = ipaddress.ip_address(ip)
         except ValueError:
             return False
-        if addr.is_multicast or addr.is_unspecified or self.excluded(ip, name):
+        effective = getattr(addr, "ipv4_mapped", None) or addr
+        if effective.is_multicast or effective.is_unspecified or self.excluded(ip, name):
             return False
-        return addr.is_global or any(addr in net for net in self.allowed)
+        public = (effective.is_global and not effective.is_loopback and not effective.is_link_local
+                  and not getattr(effective, "is_site_local", False))
+        return public or self._in(addr, self.allowed)
 
 
 DEFAULT_SCOPE = ScanScope()

@@ -608,7 +608,10 @@ def check_domain(domain, res, relay=False, extra_selectors=(), exposed=lambda ip
     if relay:
         for host in mx_hosts[:5]:
             for ip in _a_of(res, host, log)[:2]:
-                if cancelled() or not scope.allows_dns(ip, host):
+                if cancelled():
+                    return out
+                if not scope.allows_dns(ip, host):
+                    log(f"Pominięto adres spoza zakresu skanu: {host} ({ip})")
                     continue
                 key = ("relay", ip)
                 if key in tested:
@@ -639,7 +642,10 @@ def check_domain(domain, res, relay=False, extra_selectors=(), exposed=lambda ip
     log(f"  [poczta/DNS] {domain}: NS " + (", ".join(ns) or "–"))
     for host in ns[:6]:
         for ip in _a_of(res, host, log)[:2]:
-            if cancelled() or not scope.allows_dns(ip, host):
+            if cancelled():
+                return out
+            if not scope.allows_dns(ip, host):
+                log(f"Pominięto adres spoza zakresu skanu: {host} ({ip})")
                 continue
             if ("axfr", ip, domain) not in tested:
                 tested[("axfr", ip, domain)] = True

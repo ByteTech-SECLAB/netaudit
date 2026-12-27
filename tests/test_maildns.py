@@ -555,3 +555,24 @@ def test_smtp_deadline_includes_greeting(serve):
     result = md.smtp_relay_test("127.0.0.1", "example.com", port=port, timeout=.2)
     assert result["status"] == "unreachable"
     assert time.monotonic() - start < 1
+
+
+def test_private_mapped_and_site_local_destinations():
+    scope = md.net.ScanScope(["192.0.2.0/24"], ["192.0.2.1"])
+    assert not scope.allows_dns("::ffff:192.0.2.1")
+    assert not scope.allows_dns("::ffff:127.0.0.1")
+    assert not scope.allows_dns("fec0::1")
+    assert not scope.allows_dns("ff02::1")
+    assert scope.allows_dns("::ffff:192.0.2.2")
+
+
+def test_skipped_nameservers_do_not_report_success():
+    import netaudit_subdomains as sd
+
+    res = FakeRes(DOMAIN)
+    res.a = lambda host: ["127.0.0.1"]
+    logs = []
+    calls = []
+    sd.names_from_axfr("firma.pl", res, logs.append, fakes(calls)["axfr"])
+    assert not calls and any("spoza zakresu" in s for s in logs)
+    assert not any("tak powinno być" in s for s in logs)
