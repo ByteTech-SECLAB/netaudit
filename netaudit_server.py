@@ -390,6 +390,8 @@ def cmd_scan(a):
         prof = find_profile(a.profile)
         if not prof:
             raise SystemExit(T(f"[!] Nie ma profilu „{V(a.profile)}”. Lista: netaudit-server profiles"))
+        if not isinstance(prof.get("params"), dict):
+            raise SystemExit(T("[!] Niepoprawny format profilu."))
         params = dict(prof["params"], profile_id=prof.get("id"), category=prof.get("category", ""))
         params.setdefault("name", prof["name"])
         params["name"] = params.get("name") or prof["name"]

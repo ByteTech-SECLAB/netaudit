@@ -141,6 +141,18 @@ def test_legacy_bad_profile_is_visible_but_cannot_run(local, capsys):
     assert core.load_profiles() == [bad, PROFILE]
 
 
+@pytest.mark.parametrize("params", [None, 42, [["targets", ["192.0.2.1"]]]])
+def test_legacy_non_object_params_are_rejected_before_copy(local, monkeypatch, params):
+    _, calls = local
+    profile = dict(PROFILE, params=params)
+    core.save_profiles([profile])
+    monkeypatch.setattr(server.sys, "argv", ["netaudit-server", "scan", "--profile", profile["id"]])
+    with pytest.raises(SystemExit) as exc:
+        server.main()
+    assert str(exc.value) == server.T("[!] Niepoprawny format profilu.")
+    assert not calls and core.load_profiles() == [profile]
+
+
 @pytest.mark.parametrize("old_id,expected", [("legacy\n", PROFILE["id"]), ("existing", "existing")])
 def test_reimport_by_name_preserves_only_valid_timer_ids(tmp_path, local, old_id, expected):
     units, calls = local
