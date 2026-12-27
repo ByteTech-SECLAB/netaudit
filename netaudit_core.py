@@ -573,12 +573,12 @@ class ScanJob(threading.Thread):
                     break
                 if not data:
                     break
+                if hide_output:
+                    continue
                 buf += data
                 while b"\n" in buf:
                     raw, buf = buf.split(b"\n", 1)
                     line = raw.decode("utf-8", errors="replace").replace("\r", "") + "\n"
-                    if hide_output:
-                        continue
                     self._log(line)
                     m = PROG_RX.search(line)
                     if m:

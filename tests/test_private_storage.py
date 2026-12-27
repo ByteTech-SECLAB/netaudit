@@ -306,3 +306,31 @@ def test_custom_report_root_cannot_be_replaced_by_other_users(data, monkeypatch)
     assert mode(folder) == 0o755
     assert mode(Path(base)) == mode(Path(base).parent) == 0o700
     assert all(mode(Path(path)) == 0o600 for path in paths)
+
+
+@pytest.mark.parametrize("redact", [True, False])
+def test_external_jsonl_output_stays_in_private_raw_directory(data, redact):
+    """Simulate a tool writing a raw file and repeating the result on its console."""
+    import sys
+
+    job = core.ScanJob({"targets": ["192.0.2.1"], "redact": redact}, False,
+                       lambda *_: None, lambda *_: None, lambda *_: None)
+    raw = Path(job.raw)
+    storage.private_dir(raw)
+    tool = data.parent / "tool.py"
+    tool.write_text('import sys\n'
+                    'with open(sys.argv[-1], "w") as f:\n'
+                    '    f.write("private-extractor-value")\n'
+                    'print("private-extractor-value")\n'
+                    'print("private-tail", end="")\n')
+    output = raw / "results.jsonl"
+    old = os.umask(0o022)
+    try:
+        assert job._exec("local", [sys.executable, str(tool), "-jsonl", str(output)]) == 0
+    finally:
+        os.umask(old)
+    assert mode(output) == 0o600 and output.read_text() == "private-extractor-value"
+    log = Path(job._save_log())
+    assert mode(log) == 0o600
+    for value in ("private-extractor-value", "private-tail"):
+        assert (value in log.read_text()) != redact
