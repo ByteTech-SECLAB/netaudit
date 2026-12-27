@@ -20,7 +20,7 @@ import threading
 import urllib.error
 import urllib.request
 
-from netaudit_cvedb import cve_rows
+from netaudit_cvedb import cve_rows, valid_version
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 I = re.I
@@ -41,7 +41,7 @@ RULES = [
          probe=("/cgi-bin/authLogin.cgi", r"<version><!\[CDATA\[([\d.]+)\]\]></version>")),
     dict(id="mikrotik", name="MikroTik RouterOS", vendor="mikrotik", products=["routeros"], part="o",
          kind="mgmt", eol="mikrotik",
-         match=[("body", r"RouterOS router configuration page|/webfig/|RouterOS v\d|mikrotik\.com/.*routeros"),
+         match=[("body", r"RouterOS router configuration page|/webfig/|RouterOS v\d|mikrotik\.com/.{0,256}routeros"),
                 ("title", r"RouterOS|MikroTik")],
          version=[("body", r"RouterOS v?(\d+\.\d+(?:\.\d+)?)")]),
     dict(id="fortinet", name="Fortinet FortiGate (FortiOS)", vendor="fortinet", products=["fortios"], part="o",
@@ -71,7 +71,7 @@ RULES = [
          part="a", kind="mail", special="exchange", kev_always=True,
          discover=("server", r"Microsoft-IIS", "/owa/auth/logon.aspx"),
          match=[("hdr:x-owa-version", r"."), ("body", r"/owa/auth/|Outlook Web App|OwaPage")],
-         version=[("hdr:x-owa-version", r"(\d+\.\d+\.\d+(?:\.\d+)?)"),
+         version=[("hdr:x-owa-version", r"(?<!\d)(\d+\.\d+\.\d+(?:\.\d+)?)"),
                   ("body", r"/owa/(?:auth/)?(\d{2}\.\d+\.\d+(?:\.\d+)?)/")]),
     dict(id="sharepoint", name="Microsoft SharePoint", vendor=None,
          products=["sharepoint_server", "sharepoint_enterprise_server"], part="a", kind="app", kev_always=True,
@@ -206,14 +206,18 @@ def fetch(url, timeout=6, limit=512 * 1024):
     except Exception:  # noqa: BLE001
         return None
     charset = "utf-8"
-    m = re.search(r"charset=([\w-]+)", headers.get("Content-Type", "") or "")
+    m = re.search(r"""charset\s*=\s*["']?([\w-]{1,40})""", headers.get("Content-Type", "") or "", I)
     if m:
-        charset = m.group(1)
+        name = m[1].lower().replace("_", "-")
+        # Tylko kodowania tekstu, bez kodeków interpretujących sekwencje escape.
+        if re.fullmatch(r"utf-?(?:8|16|32)(?:le|be)?|(?:windows-|cp)125[0-8]|iso-?8859-\d{1,2}|latin-?1|"
+                        r"ascii|shift-jis|big5|gb(?:k|18030|2312)|euc-(?:kr|jp)|koi8-[ru]", name):
+            charset = name
     try:
         body = raw.decode(charset, errors="replace")
-    except LookupError:
+    except (LookupError, UnicodeError):
         body = raw.decode("utf-8", errors="replace")
-    t = re.search(r"<title[^>]*>(.*?)</title>", body, re.S | re.I)
+    t = re.search(r"<title\b[^<>]*>([^<]{0,4096})</title>", body, I)
     return {"status": status, "headers": {k.lower(): v for k, v in headers.items()}, "body": body,
             "title": re.sub(r"\s+", " ", t.group(1)).strip() if t else "", "url": final}
 
@@ -235,8 +239,9 @@ def _field(resp, field):
 def _match(rule, resp):
     for field, rx in rule["match"]:
         v = _field(resp, field)
-        if v and re.search(rx, v, I):
-            shown = v if field.startswith("hdr:") or field in ("server", "title") else re.search(rx, v, I).group(0)
+        match = re.search(rx, v, I) if v else None
+        if match:
+            shown = v if field.startswith("hdr:") or field in ("server", "title") else match.group(0)
             return f"{field.replace('hdr:', 'nagłówek ')}: {shown.strip()[:50]}"
     return None
 
@@ -257,7 +262,9 @@ def _version(rule, resp, base_url):
 
 
 def _transform(rule, v):
-    if rule.get("transform") == "rcversion" and v.isdigit():
+    if not valid_version(v):
+        return None
+    if rule.get("transform") == "rcversion" and v.isdecimal():
         n = int(v)
         return f"{n // 10000}.{n // 100 % 100}.{n % 100}"
     return v
@@ -421,6 +428,8 @@ def pl(n, one, few, many):
 
 
 def _exchange_eol(build):
+    if not valid_version(build):
+        return None
     v = [int(x) for x in re.findall(r"\d+", build)[:3]]
     if len(v) < 3:
         return None
@@ -534,11 +543,35 @@ def findings_for(host, detections, cvedb, min_cvss, public, add_cve_fn):
 INTERNETDB = "https://internetdb.shodan.io/"
 
 
+INTERNETDB_LIMIT = 1024 * 1024
+
+
+def _valid_internetdb(data):
+    if not isinstance(data, dict):
+        return False
+    for field in ("ports", "cpes", "tags", "vulns"):
+        values = data.get(field, [])
+        if not isinstance(values, list):
+            return False
+        if field == "ports":
+            if any(type(p) is not int or not 1 <= p <= 65535 for p in values):
+                return False
+        elif any(not isinstance(s, str) or len(s) > 1024 or not s.isprintable() for s in values):
+            return False
+    return True
+
+
 def shodan_lookup(ip, timeout=10):
     try:
         req = urllib.request.Request(INTERNETDB + ip, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+            raw = r.read(INTERNETDB_LIMIT + 1)
+            if len(raw) > INTERNETDB_LIMIT:
+                return {"_error": "brak danych"}
+            data = json.loads(raw.decode("utf-8"))
+            if not _valid_internetdb(data) or "_error" in data or "_none" in data:
+                return {"_error": "brak danych"}
+            return data
     except urllib.error.HTTPError as e:
         return {"_none": True} if e.code == 404 else {"_error": f"HTTP {e.code}"}
     except Exception as e:  # noqa: BLE001
@@ -555,8 +588,9 @@ def shodan_findings(host, data, cvedb):
             f["cves"] = cves
         out.append(f)
 
-    if not data or data.get("_error"):
-        add("INFO", "Shodan: brak odpowiedzi", (data or {}).get("_error", "brak danych"))
+    if not data or not _valid_internetdb(data) or "_error" in data:
+        message = data.get("_error") if isinstance(data, dict) else None
+        add("INFO", "Shodan: brak odpowiedzi", message if isinstance(message, str) else "brak danych")
         return out
     if data.get("_none"):
         add("INFO", "Shodan nie ma danych o tym adresie", "adres nie jest (jeszcze) w indeksie InternetDB")
