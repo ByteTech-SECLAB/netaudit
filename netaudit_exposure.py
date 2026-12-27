@@ -12,8 +12,9 @@ Lekki test (ok. 25–35 zapytań na stronę), bezpieczny także dla urządzeń w
 Każde znalezisko jest potwierdzane treścią odpowiedzi, a nie samym kodem 200 – strony zwracające 200 na wszystko
 („miękkie 404”) nie dają fałszywych alarmów.
 """
-import re
 from itertools import islice
+import json
+import re
 import threading
 import uuid
 from urllib.parse import unquote, urlsplit
@@ -45,27 +46,46 @@ _PEM = re.compile(r"(-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY-----).*?(?=-----END [
 
 
 def _assignments(text):
-    """Maskuj wartość z separatorami lub z escapowanymi cudzysłowami, także gdy urywa ją limit odczytu."""
+    """Maskuj wartości przed skróceniem tekstu, także gdy urywa je limit odczytu."""
     parts, pos = [], 0
+    quotes = ('"', "'")
     for m in _ASSIGN.finditer(text):
         if m.start() < pos:
             continue
-        key = m[1]
-        setting = (m[2] in ("=", "=>", ":") and key.upper() not in _PUBLIC_SETTINGS
-                   and not (m[2] == ":" and text.startswith("//", m.end())))
-        if not setting and not _SENSITIVE.search(key):
+        key, sep = m.groups()
+        start = m.end()
+        if start == len(text):
+            break
+        before = text[m.start() - 1] if m.start() else ""
+        field = sep == ":" and before in quotes
+        setting = sep in ("=", "=>") or (sep == ":" and (field or not before or before.isspace())
+                                        and not text.startswith("//", start))
+        if not (setting and key.upper() not in _PUBLIC_SETTINGS) and not _SENSITIVE.search(key):
             continue
-        value = None
-        quotes = ('"', "'")
-        if (m[2] == ":" and m.start() and text[m.start() - 1] in quotes
-                and text[m.end():m.end() + 1] not in quotes):
-            value = _SCALAR.match(text, m.end())
-        value = value or _VALUE.match(text, m.end())
-        if not value or value[0] in ('""', "''"):
+        # W obiekcie JSON maskuj osobne pola, a w tablicy całą wartość.
+        if field and text[start] == "{":
             continue
-        quote = value[0][0] if value[0][0] in quotes else ""
-        parts.extend((text[pos:m.end()], quote + MASK + quote))
-        pos = value.end()
+        quote = ""
+        if field and text[start] == "[":
+            try:
+                _, end = json.JSONDecoder().raw_decode(text, start)
+            except (ValueError, RecursionError):
+                end = len(text)
+        else:
+            value = _SCALAR.match(text, start) if field and text[start] not in quotes else None
+            value = value or _VALUE.match(text, start)
+            if not value:
+                continue
+            end = value.end()
+            if text[start] in quotes:
+                quote = text[start]
+                if sep == "=" and end < len(text) and text[end] not in " \t\r\n,;}>)/#":
+                    # Sklejone fragmenty wartości, np. w zmiennej środowiskowej.
+                    end = re.compile(r"[^\r\n]*").match(text, end).end()
+                elif value[0] in ('""', "''"):
+                    continue
+        parts.extend((text[pos:start], quote + MASK + quote))
+        pos = end
     parts.append(text[pos:])
     return "".join(parts)
 
@@ -85,7 +105,9 @@ def redact(text, mask=True):
     text = re.sub(r"(://)[^/?#\s]+@", r"\1••••••@", text)
     text = re.sub(r"^([ \t]*[^:\s<>{}]+):(?:\$apr1\$|\$2[aby]\$|\{SHA\})?[./0-9A-Za-z$+=]{8,}[ \t]*\r?$",
                   r"\1:••••••", text, flags=re.M)
-    text = re.sub(r"(<(?:password|pass|pwd|secret|key|token)\b[^<>]*>)[^<]+", r"\1••••••", text, flags=re.I)
+    text = re.sub(r"<!\[CDATA\[.*?(?:\]\]>|\Z)", MASK, text, flags=re.S)
+    text = re.sub(r"(<(?:password|pass|pwd|secret|key|token|value|connectionString)\b[^<>]*>)[^<]+",
+                  r"\1••••••", text, flags=re.I)
     return _assignments(text)
 
 
