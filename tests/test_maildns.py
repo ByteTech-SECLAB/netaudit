@@ -576,3 +576,26 @@ def test_skipped_nameservers_do_not_report_success():
     sd.names_from_axfr("firma.pl", res, logs.append, fakes(calls)["axfr"])
     assert not calls and any("spoza zakresu" in s for s in logs)
     assert not any("tak powinno być" in s for s in logs)
+
+
+def test_smtp_cancellation_interrupts_partial_line(serve):
+    import time
+    import threading
+
+    arrived = threading.Event()
+    release = threading.Event()
+
+    class Hold(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.wfile.write(b"220 partial")
+            arrived.set()
+            release.wait(3)
+
+    port = serve(Hold)
+    start = time.monotonic()
+    try:
+        result = md.smtp_relay_test("127.0.0.1", "example.com", port=port, timeout=3, cancelled=arrived.is_set)
+        assert arrived.is_set() and result["status"] == "unreachable"
+        assert time.monotonic() - start < 1.5
+    finally:
+        release.set()

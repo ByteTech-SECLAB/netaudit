@@ -8,6 +8,27 @@ import netaudit_exposure as ex
 import netaudit_fingerprint as fp
 
 
+@pytest.fixture(scope="module", params=[False, True], ids=["http", "https"])
+def transport(request, tmp_path_factory):
+    import shutil
+    import ssl
+    import subprocess
+
+    if not request.param:
+        return None
+    openssl = shutil.which("openssl")
+    if not openssl:
+        pytest.skip("local HTTPS test needs openssl")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    folder = tmp_path_factory.mktemp("tls")
+    key, cert = folder / "key", folder / "cert"
+    subprocess.run([openssl, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-keyout", key,
+                    "-out", cert, "-days", "1", "-subj", "/CN=app.example.com"],
+                   check=True, capture_output=True, timeout=15)
+    tls.load_cert_chain(cert, key)
+    return tls
+
+
 @pytest.fixture
 def web_server(monkeypatch):
     monkeypatch.setenv("no_proxy", "127.0.0.1")
@@ -88,7 +109,7 @@ def test_redirect_scope(web_server):
 
 @pytest.mark.parametrize("fetch", [fp.fetch, ex.raw])
 @pytest.mark.parametrize("phase", ["headers", "body", "error", "chunked"])
-def test_elapsed_timeout_covers_whole_response(fetch, phase, web_server):
+def test_elapsed_timeout_covers_whole_response(fetch, phase, web_server, transport):
     import time
 
     def slow(handler):
@@ -107,14 +128,14 @@ def test_elapsed_timeout_covers_whole_response(fetch, phase, web_server):
         except OSError:
             pass
 
-    base, _ = web_server({"/": slow})
+    base, _ = web_server({"/": slow}, transport)
     start = time.monotonic()
     assert fetch(base, timeout=.2) is None
     assert time.monotonic() - start < 1
 
 
 @pytest.mark.parametrize("module", ["fingerprint", "exposure"])
-def test_cancel_before_first_response(web_server, module):
+def test_cancel_before_first_response(web_server, module, transport):
     import time
     arrived = threading.Event()
     release = threading.Event()
@@ -123,7 +144,7 @@ def test_cancel_before_first_response(web_server, module):
         arrived.set()
         release.wait(3)
 
-    base, seen = web_server({"/": hold})
+    base, seen = web_server({"/": hold}, transport)
     hosts = {"one": {"ip": "127.0.0.1", "ports": []}}
     endpoints = lambda h: [(80, [base])]  # noqa: E731
     start = time.monotonic()
@@ -204,28 +225,13 @@ def test_large_malformed_responses(monkeypatch):
     assert lib["version"] == "1.6.1"
 
 
-@pytest.mark.parametrize("https", [False, True])
-def test_direct_requests_keep_scanned_ip_across_redirects(web_server, tmp_path, monkeypatch, https):
+def test_direct_requests_keep_scanned_ip_across_redirects(web_server, monkeypatch, transport):
     import socket
-    import ssl
-    import shutil
-    import subprocess
 
-    tls = None
-    if https:
-        openssl = shutil.which("openssl")
-        if not openssl:
-            pytest.skip("local HTTPS test needs openssl")
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        key, cert = tmp_path / "key", tmp_path / "cert"
-        subprocess.run([openssl, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-keyout", key,
-                        "-out", cert, "-days", "1", "-subj", "/CN=app.example.com"],
-                       check=True, capture_output=True, timeout=15)
-        tls.load_cert_chain(cert, key)
     base, seen = web_server({
         "/": (302, {"Location": "/ok"}, b""),
         "/ok": (200, {}, b"<title>Apache Tomcat</title>Apache Tomcat"),
-    }, tls)
+    }, transport)
     monkeypatch.setenv("no_proxy", "app.example.com")
     getaddrinfo = socket.getaddrinfo
     addresses = []
