@@ -133,3 +133,69 @@ def test_cancel_before_first_response(web_server, module):
         assert seen == ["/"]
     finally:
         release.set()
+
+
+def test_script_scope(web_server, tmp_path):
+    other, outside = web_server({"/": (200, {}, b"<title>Other</title>")})
+    fn = tmp_path / "example.js"
+    fn.write_text("test data")
+    base, seen = web_server({"/app.js": (302, {"Location": other + "/"}, b"")})
+    assert fp.fetch(fn.as_uri()) is None and ex.raw(fn.as_uri()) is None
+    refs = [other, other.removeprefix("http:"), fn.as_uri(), "ftp://example.com/a", "http://[",
+            base.replace("http:", "https:"), base.replace("//", "//user@"), "/app.js", "/app.js#two"]
+    body = "".join(f'<script src="{r}"></script>' for r in refs)
+    assert ex._script_srcs(body, base) == [base + "/app.js"]
+    assert ex.scan_client_code(base, body)[2] == 1
+    assert "/app.js" in seen and not outside
+
+
+def test_bad_links_do_not_discard_other_findings(web_server):
+    body = b'<a href="http://[">broken</a><a href="/valid/page.php">ok</a>'
+    base, seen = web_server({"/": (200, {}, body), "/.env": (200, {}, b"DB_PASSWORD=sample")})
+    assert any(".env" in f["title"] for f in ex.check(base))
+    assert "/valid/" in seen and "/valid/page.php" in seen
+
+
+def test_directory_and_script_budgets():
+    base = "https://example.com"
+    body = "".join(f'<a href="/{i}/b"></a>' for i in range(35000))
+    assert ex._dirs_from_page(body, base) == [str(i) for i in range(ex.MAX_DIRS)]
+    body = "".join(f'<script src="/{i}.js"></script>' for i in range(500))
+    assert ex._script_srcs(body, base) == [base + f"/{i}.js" for i in range(ex.MAX_JS)]
+
+
+def test_listing_budget_and_broken_link(monkeypatch):
+    def listing(url, **kwargs):
+        body = '<title>Index of /</title><a href="http://[">x</a><a href="sub/">more</a>'
+        body += "".join(f'<a href="{i}.txt">x</a>' * 2 for i in range(200))
+        return {"status": 200, "body": body}
+
+    monkeypatch.setattr(ex, "raw", listing)
+    monkeypatch.setattr(ex, "WALK_MAX_FILES", 350)
+    files, dirs, truncated = ex.walk_listing("https://example.com", ["/"])
+    assert truncated and len(files) == len(set(files)) == 350 and dirs == ["/", "/sub/"]
+    assert files[0] == "/0.txt"
+
+
+def test_config_validation_without_overlapping_repetitions():
+    lines = "operator:ABCDEFGHIJKLM\n" * 1500
+    assert ex._htpasswd(lines)
+    assert not ex._htpasswd(lines + "!")
+    assert not ex._htpasswd("\n" * 65536)
+    comments = "<?xml version='1.0'?>\n" + "<!--a-->\n" * 4000
+    assert ex._web_config(comments + "<configuration>")
+    assert not ex._web_config(comments + "x")
+    assert not ex._web_config("<!--<configuration>")
+
+
+def test_large_malformed_responses(monkeypatch):
+    base = "https://example.com"
+    blank = b"\n" * 65536
+    monkeypatch.setattr(ex, "raw", lambda url, **kw: {
+        "status": 200, "body": blank.decode(), "data": blank, "ctype": "text/plain", "headers": {}
+    } if url.endswith("/.env") else None)
+    for body in ("<a " * 170000, "a" * 524288, "angular " * 65500, "<script " * 65000, "eyJabcdefgh-" * 40000):
+        monkeypatch.setattr(ex, "fetch", lambda url: {"body": body})
+        assert ex.check(base) == []
+    [lib] = ex.detect_js_libs([("/", "angular.version = {full: '1.6.1'}")])
+    assert lib["version"] == "1.6.1"
