@@ -75,3 +75,75 @@ def test_optional_feed_size_failure_preserves_previous_data(tmp_path, monkeypatc
     for query in ["SELECT cve FROM epss", "SELECT cve FROM kev", "SELECT cycle FROM eol"]:
         assert con.execute(query).fetchall() == [("old",)]
     con.close()
+
+
+@pytest.fixture
+def database(tmp_path, monkeypatch):
+    folder = tmp_path / "netaudit"
+    path = folder / "cve.sqlite"
+    year = db.dt.datetime.now(db.dt.timezone.utc).year
+    monkeypatch.setattr(db, "DATA_DIR", str(folder))
+    monkeypatch.setattr(db, "DB_PATH", str(path))
+    monkeypatch.setattr(db, "FIRST_YEAR", year)
+    monkeypatch.setattr(db, "EPSS_URLS", ["https://example.com/epss"])
+    monkeypatch.setattr(db, "KEV_URLS", ["https://example.com/kev"])
+    monkeypatch.setattr(db, "EOL_SLUGS", ["example"])
+    monkeypatch.setattr(db, "EOL_BASE", "https://example.com/eol")
+    monkeypatch.setattr(db, "FEED_BASE", "https://example.com/nvd")
+    feeds = {
+        f"nvdcve-2.0-{year}.json.gz": gzip.compress(b'{"vulnerabilities":[{"cve":{"id":"first"}}]}'),
+        "nvdcve-2.0-modified.json.gz": gzip.compress(b'{"vulnerabilities":[{"cve":{"id":"second"}}]}'),
+        "epss": gzip.compress(b"# example\ncve,epss,percentile\nfirst,0.2,0.5\n"),
+        "kev": b'{"vulnerabilities":[{"cveID":"first"}]}',
+        "example.json": b'[{"cycle":"1.0", "eol":true}]',
+    }
+
+    def get(req, **kw):
+        assert req.full_url.startswith("https://example.com/")
+        return Response(feeds[req.full_url.rsplit("/", 1)[1]])
+
+    monkeypatch.setattr(db.urllib.request, "urlopen", get)
+    return path, feeds
+
+
+def test_full_then_incremental_update(database):
+    import stat
+    from contextlib import closing
+
+    path, feeds = database
+    info = db.update()
+    assert info["cves"] == 2 and info["kev"] == 1 and info["schema_ok"]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    feeds["nvdcve-2.0-modified.json.gz"] = gzip.compress(b'{"vulnerabilities":[{"cve":{"id":"third"}}]}')
+    feeds["epss"] = gzip.compress(b"cve,epss,percentile\nsecond,0.1,0.2\nbad,no,no\n")
+    assert db.update()["cves"] == 3
+    with closing(sqlite3.connect(path)) as con:
+        assert con.execute("SELECT cve FROM epss").fetchall() == [("first",)]
+        assert con.execute("SELECT cycle FROM eol").fetchall() == [("1.0",)]
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_bad_update_preserves_database_and_discards_partial_rows(database, monkeypatch, full):
+    path, feeds = database
+    db.update(full=True)
+    monkeypatch.setattr(db, "MIB", 16)
+    monkeypatch.setattr(db, "MAX_NVD", 128)
+    feeds["nvdcve-2.0-modified.json.gz"] = gzip.compress(
+        b'{"vulnerabilities":[{"cve":{"id":"third"}}]}' + b" " * 200)
+    with pytest.raises(ValueError, match="limit"):
+        db.update(full=full)
+    assert db.info()["cves"] == 2
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_database_update_rejects_symlink(database):
+    path, feeds = database
+    path.parent.mkdir()
+    original = path.parent.parent / "other"
+    original.write_text("unchanged")
+    path.symlink_to(original)
+    with pytest.raises(OSError):
+        db.update(full=False)
+    assert original.read_text() == "unchanged"

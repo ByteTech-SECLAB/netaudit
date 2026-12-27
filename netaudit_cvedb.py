@@ -12,6 +12,7 @@ Dopasowanie wykrytych wersji do CVE odbywa się lokalnie w SQLite, więc podczas
 Pobieranie respektuje zmienne https_proxy / HTTPS_PROXY (np. jeśli chcesz ściągać przez VPN).
 """
 import codecs
+from contextlib import closing
 import csv
 import datetime as dt
 import gzip
@@ -21,6 +22,8 @@ import re
 import sqlite3
 import tempfile
 import urllib.request
+
+import netaudit_storage as storage
 
 DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "netaudit")
 DB_PATH = os.path.join(DATA_DIR, "cve.sqlite")
@@ -285,7 +288,7 @@ def _download(url, dest, progress, label, cancelled, limit=None):
             for chunk in _chunks(r, limit, 1 << 16, cancelled):
                 f.write(chunk)
                 done += len(chunk)
-                progress(f"{label} – {done / 1048576:.1f} MB", done / total if total else None)
+                progress(f"{label} – {done / 1048576:.1f} MB", min(done / total, 1) if total else None)
 
 
 def _import_feed(con, url, tmpdir, progress, label, cancelled, log):
@@ -394,13 +397,16 @@ def _meta_get(con, k):
 
 def update(progress=lambda *a: None, log=lambda *a: None, cancelled=lambda: False, full=None):
     """Aktualizuje bazę. full=None → automatycznie (pełna przy braku bazy lub gdy starsza niż 7 dni)."""
-    os.makedirs(DATA_DIR, exist_ok=True)
+    storage.private_dir(DATA_DIR)
+    if os.path.lexists(DB_PATH):
+        with storage.read_private(DB_PATH):
+            pass
     now = dt.datetime.now(dt.timezone.utc)
     if full is None:
         full = True
         if os.path.exists(DB_PATH):
             try:
-                with sqlite3.connect(DB_PATH) as c:
+                with closing(sqlite3.connect(DB_PATH)) as c:
                     last = _meta_get(c, "nvd_synced")
                     schema = _meta_get(c, "schema")
                 if last and schema == SCHEMA_VERSION and now - dt.datetime.fromisoformat(last) < INCREMENTAL_MAX_AGE:
@@ -408,16 +414,14 @@ def update(progress=lambda *a: None, log=lambda *a: None, cancelled=lambda: Fals
             except Exception:  # noqa: BLE001
                 full = True
 
-    with tempfile.TemporaryDirectory(prefix="netaudit_cve_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="netaudit_cve_", dir=DATA_DIR) as tmp:
         if full:
-            target = DB_PATH + ".new"
-            if os.path.exists(target):
-                os.remove(target)
-            con = sqlite3.connect(target)
-            con.executescript(SCHEMA)
-            con.execute("PRAGMA journal_mode=OFF")
-            con.execute("PRAGMA synchronous=OFF")
-            try:
+            # Prywatna baza robocza na tym samym systemie plików co cel.
+            target = os.path.join(tmp, "cve.sqlite")
+            with closing(sqlite3.connect(target)) as con:
+                os.chmod(target, 0o600)
+                con.executescript(SCHEMA)
+                con.execute("PRAGMA synchronous=OFF")
                 # indeks potrzebny do DELETE przy imporcie; tworzony na pustej tabeli jest tani
                 con.execute("CREATE INDEX IF NOT EXISTS ix_cve ON cpe_match(cve)")
                 years = list(range(FIRST_YEAR, now.year + 1))
@@ -436,16 +440,9 @@ def update(progress=lambda *a: None, log=lambda *a: None, cancelled=lambda: Fals
                 con.execute("INSERT OR REPLACE INTO meta VALUES ('full_synced', ?)", (now.isoformat(),))
                 con.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (SCHEMA_VERSION,))
                 con.commit()
-                con.close()
-                os.replace(target, DB_PATH)
-            except BaseException:
-                con.close()
-                if os.path.exists(target):
-                    os.remove(target)
-                raise
+            os.replace(target, DB_PATH)
         else:
-            con = sqlite3.connect(DB_PATH)
-            try:
+            with closing(sqlite3.connect(DB_PATH)) as con:
                 log("Aktualizacja przyrostowa (zmiany z ostatnich 8 dni)")
                 _import_feed(con, f"{FEED_BASE}/nvdcve-2.0-modified.json.gz", tmp, progress,
                              "NVD – ostatnie zmiany", cancelled, log)
@@ -456,8 +453,6 @@ def update(progress=lambda *a: None, log=lambda *a: None, cancelled=lambda: Fals
                 con.executescript(INDEXES)
                 con.execute("INSERT OR REPLACE INTO meta VALUES ('nvd_synced', ?)", (now.isoformat(),))
                 con.commit()
-            finally:
-                con.close()
     return info()
 
 
@@ -465,7 +460,7 @@ def info():
     if not os.path.exists(DB_PATH):
         return None
     try:
-        with sqlite3.connect(DB_PATH) as c:
+        with closing(sqlite3.connect(DB_PATH)) as c:
             synced = _meta_get(c, "nvd_synced")
             if not synced:
                 return None
