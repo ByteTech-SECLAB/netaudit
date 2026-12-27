@@ -193,3 +193,14 @@ def test_nuclei_callback_masks_arbitrary_extractor_values(tmp_path, mask):
     assert "page" in finding["detail"]
     for secret in ["unknown-data", "private-value", "sensitive"]:
         assert (secret in finding["detail"]) != mask
+
+
+@pytest.mark.parametrize("text", [
+    "custom_setting=example-value", 'customSetting: "example-value"',
+    '{"customSetting":"example-value","user":"app"}',
+    '<add key="CompanySetting" value="example-value" />',
+    "https://user:pass@example-value@example.com/project",
+])
+def test_unknown_configuration_values_and_url_userinfo(text):
+    assert "example-value" not in exq.redact(text)
+    assert exq.redact(text, False) == text

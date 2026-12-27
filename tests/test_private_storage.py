@@ -174,3 +174,19 @@ def test_private_reports_and_no_retained_secrets(data):
         assert mode(p) == 0o600 and not p.is_symlink()
         assert "SECRET_" not in p.read_text()
     assert "DB_PASSWORD" in Path(paths[0]).read_text()
+
+
+@pytest.mark.parametrize("old_mask", [False, True])
+def test_masked_comparison_does_not_copy_old_evidence(data, old_mask):
+    f = dict(ip=SCAN["targets"][0], hostname="example.com", port="443/tcp", title="Example", sev="INFO",
+             detail="old-private", verify=["old-private"], evidence=[{"snippet": "old-private"}])
+    core.save_scan(dict(SCAN, params={"redact": old_mask}, findings=[f]))
+    current = dict(SCAN, id="next-scan", started="2026-01-03T03:00:00")
+    core.compare_with_previous(current)
+    assert current["resolved"][0]["title"] == "Example"
+    assert "old-private" not in str(current)
+    core.save_scan(current)
+    folder, paths, _, summary = srv.write_reports(current)
+    for path in [Path(folder) / "scan.json", Path(summary), data / "scans" / "next-scan.json", *map(Path, paths)]:
+        assert "old-private" not in path.read_text()
+    assert "old-private" in core.load_scan("test-1")["findings"][0]["detail"]

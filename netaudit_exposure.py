@@ -37,7 +37,8 @@ def raw(url, limit=64 * 1024, timeout=6):
 MASK = "••••••"
 _ASSIGN = re.compile(r"""(?<![\w-])([\w-]{1,128})(?:["']?\])?["']?[ \t]*(=>|[:=,])[ \t]*""")
 _SENSITIVE = re.compile(r"pass|pwd|secret|token|key|connectionstring|auth|credential|(?:url|uri|dsn)$", re.I)
-_PUBLIC_SETTINGS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_USERNAME", "DB_NAME", "DB_DATABASE", "APP_ENV", "APP_DEBUG"}
+_PUBLIC_SETTINGS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_USERNAME", "DB_NAME", "DB_DATABASE", "APP_ENV", "APP_DEBUG",
+                    "HOST", "HOSTNAME", "PORT", "USER", "USERNAME"}
 _VALUE = re.compile(r""""(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)|[^'"\r\n][^\r\n]*""", re.S)
 _SCALAR = re.compile(r"""[^\r\n,}]+(?=,\s*["'][\w-]{1,128}["']\s*:|})""")
 _PEM = re.compile(r"(-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY-----).*?(?=-----END [A-Z0-9 ]{0,48}PRIVATE KEY-----|\Z)", re.S)
@@ -50,7 +51,8 @@ def _assignments(text):
         if m.start() < pos:
             continue
         key = m[1]
-        setting = m[2] == "=" and key.isupper() and key not in _PUBLIC_SETTINGS
+        setting = (m[2] in ("=", "=>", ":") and key.upper() not in _PUBLIC_SETTINGS
+                   and not (m[2] == ":" and text.startswith("//", m.end())))
         if not setting and not _SENSITIVE.search(key):
             continue
         value = None
@@ -80,7 +82,7 @@ def redact(text, mask=True):
     if not mask:
         return text
     text = _PEM.sub(r"\1 •••••• ", text)
-    text = re.sub(r"(://)[^/?#\s@]+@", r"\1••••••@", text)
+    text = re.sub(r"(://)[^/?#\s]+@", r"\1••••••@", text)
     text = re.sub(r"^([ \t]*[^:\s<>{}]+):(?:\$apr1\$|\$2[aby]\$|\{SHA\})?[./0-9A-Za-z$+=]{8,}[ \t]*\r?$",
                   r"\1:••••••", text, flags=re.M)
     text = re.sub(r"(<(?:password|pass|pwd|secret|key|token)\b[^<>]*>)[^<]+", r"\1••••••", text, flags=re.I)
@@ -177,7 +179,7 @@ def detect_js_libs(sources):
             if valid_version(ver) and (name, ver) not in seen:
                 seen.add((name, ver))
                 out.append({"name": name, "products": products, "version": ver,
-                            "loc": src if src == "/" or not src.startswith("http") else src})
+                            "loc": src})
     return out
 
 
@@ -240,7 +242,7 @@ def scan_client_code(base, main_body, max_js=MAX_JS, mask=True):
         r = fetch(url)
         n_req += 1
         if r and r.get("body"):
-            sources.append((url if url.startswith(base) else url, r["body"]))
+            sources.append((url, r["body"]))
     seen_secret, groups = set(), {}       # jedna wartość = jedno znalezisko (bez względu na sposób wykrycia)
     endpoints = {}
 
@@ -474,7 +476,7 @@ def webconfig_rating(body):
     Groźny jest dopiero wtedy, gdy zawiera hasła, connection stringi lub machineKey."""
     parts = [d for rx, d in WEBCONFIG_PARTS if re.search(rx, body, re.I)]
     has = ("zawiera: " + ", ".join(parts) + ". ") if parts else ""
-    if re.search(r"<machineKey[^>]*(validationKey|decryptionKey)\s*=\s*\"[0-9A-F]{16,}", body, re.I):
+    if re.search(r"<machineKey[^<>]*(validationKey|decryptionKey)\s*=\s*\"[0-9A-F]{16,}", body, re.I):
         return ("KRYTYCZNE", "Plik web.config z kluczem machineKey dostępny z sieci",
                 has + "Znając machineKey, można sfałszować ViewState/ciasteczka aplikacji .NET – to znana droga "
                 "do wykonania kodu na serwerze.")
