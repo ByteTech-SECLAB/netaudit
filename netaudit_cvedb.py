@@ -11,6 +11,7 @@ Dopasowanie wykrytych wersji do CVE odbywa się lokalnie w SQLite, więc podczas
 
 Pobieranie respektuje zmienne https_proxy / HTTPS_PROXY (np. jeśli chcesz ściągać przez VPN).
 """
+import codecs
 import csv
 import datetime as dt
 import gzip
@@ -142,48 +143,84 @@ def version_matches(ver, v, u, vsi, vse, vei, vee):
 # ---------------------------------------------------------------------------
 # Strumieniowe czytanie dużych plików JSON (bez ładowania całości do RAM)
 # ---------------------------------------------------------------------------
-def iter_feed(path, key="vulnerabilities"):
+# Osobne limity na plik sieciowy, rozwinięcie gzip i pojedynczy element JSON.
+MIB = 1 << 20
+MAX_DOWNLOAD = 128 * MIB
+MAX_NVD = 1024 * MIB
+MAX_HEADER = 2 * MIB
+MAX_ENTRY = 16 * MIB
+MAX_EPSS = 64 * MIB
+MAX_KEV = 16 * MIB
+MAX_EOL = 2 * MIB
+
+
+def _check_size(size, limit):
+    if size > limit:
+        raise ValueError(f"Przekroczono limit rozmiaru danych: {limit} B")
+
+
+def _chunks(stream, limit, chunk_size, cancelled=lambda: False):
+    total = 0
+    while True:
+        if cancelled():
+            raise Cancelled()
+        chunk = stream.read(min(chunk_size, limit - total + 1))
+        if not chunk:
+            return
+        total += len(chunk)
+        _check_size(total, limit)
+        yield chunk
+
+
+def _json(stream, limit):
+    return json.loads(b"".join(_chunks(stream, limit, 65536)).decode("utf-8"))
+
+
+def iter_feed(path, key="vulnerabilities", cancelled=lambda: False):
+    with gzip.open(path, "rb") as fh:
+        chunks = codecs.iterdecode(_chunks(fh, MAX_NVD, MIB, cancelled), "utf-8")
+        yield from _entries(chunks, key)
+
+
+def _entries(chunks, key):
     dec = json.JSONDecoder()
-    with gzip.open(path, "rt", encoding="utf-8") as fh:
-        buf, pos, eof = "", 0, False
-        marker = f'"{key}"'
-        while True:
-            chunk = fh.read(1 << 20)
-            if not chunk:
-                return
-            buf += chunk
-            i = buf.find(marker)
-            j = buf.find("[", i) if i >= 0 else -1
-            if j >= 0:
-                pos = j + 1
-                break
-        while True:
-            while True:
-                while pos < len(buf) and buf[pos] in " \t\r\n,":
-                    pos += 1
-                if pos < len(buf) or eof:
-                    break
-                chunk = fh.read(1 << 20)
-                if not chunk:
-                    eof = True
-                else:
-                    buf, pos = buf[pos:] + chunk, 0
-            if pos >= len(buf) or buf[pos] == "]":
+    marker = f'"{key}"'
+    buf = ""
+    for chunk in chunks:
+        buf += chunk
+        i = buf.find(marker)
+        j = buf.find("[", i) if i >= 0 else -1
+        if j >= 0:
+            _check_size(j + 1, MAX_HEADER)
+            buf = buf[j + 1:]
+            break
+        _check_size(len(buf), MAX_HEADER)
+    else:
+        raise ValueError("Niepoprawny plik NVD")
+
+    pos = 0
+    while True:
+        while pos < len(buf) and buf[pos] in " \t\r\n,":
+            pos += 1
+        if pos < len(buf):
+            if buf[pos] == "]":
+                # Sprawdź również limit oraz sumę kontrolną na końcu gzip.
+                for _ in chunks:
+                    pass
                 return
             try:
                 obj, end = dec.raw_decode(buf, pos)
             except json.JSONDecodeError:
-                if eof:
-                    raise
-                chunk = fh.read(1 << 20)
-                if not chunk:
-                    eof = True
-                buf, pos = buf[pos:] + chunk, 0
+                _check_size(len(buf) - pos, MAX_ENTRY)
+            else:
+                _check_size(end - pos, MAX_ENTRY)
+                yield obj
+                pos = end
                 continue
-            yield obj
-            pos = end
-            if pos > (1 << 21):
-                buf, pos = buf[pos:], 0
+        chunk = next(chunks, None)
+        if chunk is None:
+            raise ValueError("Niepoprawny plik NVD")
+        buf, pos = buf[pos:] + chunk, 0
 
 
 # ---------------------------------------------------------------------------
@@ -234,27 +271,28 @@ def _import_cve(con, item):
         con.executemany("INSERT INTO cpe_match VALUES (?,?,?,?,?,?,?,?,?)", rows)
 
 
-def _download(url, dest, progress, label, cancelled):
+def _download(url, dest, progress, label, cancelled, limit=None):
+    limit = min(MAX_DOWNLOAD, limit) if limit is not None else MAX_DOWNLOAD
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
+    with urllib.request.urlopen(req, timeout=120) as r:
+        length = r.headers.get("Content-Length") or "0"
+        if not re.fullmatch(r"[0-9]{1,20}", length):
+            raise ValueError("Niepoprawny nagłówek Content-Length")
+        total = int(length)
+        _check_size(total, limit)
         done = 0
-        while True:
-            if cancelled():
-                raise Cancelled()
-            chunk = r.read(1 << 16)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            progress(f"{label} – {done / 1048576:.1f} MB", done / total if total else None)
+        with open(dest, "wb") as f:
+            for chunk in _chunks(r, limit, 1 << 16, cancelled):
+                f.write(chunk)
+                done += len(chunk)
+                progress(f"{label} – {done / 1048576:.1f} MB", done / total if total else None)
 
 
 def _import_feed(con, url, tmpdir, progress, label, cancelled, log):
     gz = os.path.join(tmpdir, "feed.json.gz")
     _download(url, gz, progress, f"Pobieranie {label}", cancelled)
     n = 0
-    for item in iter_feed(gz):
+    for item in iter_feed(gz, cancelled=cancelled):
         _import_cve(con, item)
         n += 1
         if n % 2000 == 0:
@@ -271,14 +309,14 @@ def _import_kev(con, tmpdir, progress, cancelled, log):
     for url in KEV_URLS:
         try:
             p = os.path.join(tmpdir, "kev.json")
-            _download(url, p, progress, "Pobieranie CISA KEV", cancelled)
-            with open(p, encoding="utf-8") as fh:
-                data = json.load(fh)
-            con.execute("DELETE FROM kev")
-            con.executemany("INSERT OR REPLACE INTO kev VALUES (?,?,?,?)",
-                            [(v["cveID"], v.get("dateAdded"), v.get("knownRansomwareCampaignUse"),
-                              v.get("vulnerabilityName")) for v in data.get("vulnerabilities", [])])
-            con.commit()
+            _download(url, p, progress, "Pobieranie CISA KEV", cancelled, MAX_KEV)
+            with open(p, "rb") as fh:
+                data = _json(fh, MAX_KEV)
+            with con:
+                con.execute("DELETE FROM kev")
+                con.executemany("INSERT OR REPLACE INTO kev VALUES (?,?,?,?)",
+                                ((v["cveID"], v.get("dateAdded"), v.get("knownRansomwareCampaignUse"),
+                                  v.get("vulnerabilityName")) for v in data["vulnerabilities"]))
             log(f"CISA KEV: {len(data.get('vulnerabilities', []))} wpisów")
             return
         except Cancelled:
@@ -287,20 +325,34 @@ def _import_kev(con, tmpdir, progress, cancelled, log):
             log(f"Uwaga: nie udało się pobrać KEV z {url}: {e}")
 
 
+def _epss_lines(stream, cancelled):
+    total = 0
+    while True:
+        if cancelled():
+            raise Cancelled()
+        line = stream.readline(min(MAX_EPSS - total, 4096) + 1)
+        if not line:
+            return
+        total += len(line)
+        _check_size(total, MAX_EPSS)
+        _check_size(len(line), 4096)
+        if not line.startswith(b"#"):
+            yield line.decode("utf-8")
+
+
 def _import_epss(con, tmpdir, progress, cancelled, log):
     for url in EPSS_URLS:
         try:
             p = os.path.join(tmpdir, "epss.csv.gz")
             _download(url, p, progress, "Pobieranie EPSS", cancelled)
-            rows = []
-            with gzip.open(p, "rt", encoding="utf-8") as fh:
-                lines = (ln for ln in fh if not ln.startswith("#"))
-                for r in csv.DictReader(lines):
-                    rows.append((r["cve"], float(r["epss"]), float(r["percentile"])))
-            con.execute("DELETE FROM epss")
-            con.executemany("INSERT OR REPLACE INTO epss VALUES (?,?,?)", rows)
-            con.commit()
-            log(f"EPSS: {len(rows)} wpisów")
+            with gzip.open(p, "rb") as fh, con:
+                reader = csv.DictReader(_epss_lines(fh, cancelled))
+                con.execute("DELETE FROM epss")
+                rows = ((r["cve"], float(r["epss"]), float(r["percentile"])) for r in reader)
+                result = con.executemany("INSERT OR REPLACE INTO epss VALUES (?,?,?)", rows)
+                if not result.rowcount:
+                    raise ValueError("Niepoprawny plik EPSS")
+            log(f"EPSS: {result.rowcount} wpisów")
             return
         except Cancelled:
             raise
@@ -317,10 +369,10 @@ def _import_eol(con, tmpdir, progress, cancelled, log):
         try:
             req = urllib.request.Request(f"{EOL_BASE}/{slug}.json", headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=30) as r:
-                data = json.loads(r.read().decode("utf-8"))
+                data = _json(r, MAX_EOL)
         except Exception:  # noqa: BLE001 – brak produktu w serwisie albo błąd sieci: pomijamy
             continue
-        if not isinstance(data, list):
+        if not isinstance(data, list) or not all(isinstance(c, dict) for c in data):
             continue
         con.execute("DELETE FROM eol WHERE slug=?", (slug,))
         for c in data:
