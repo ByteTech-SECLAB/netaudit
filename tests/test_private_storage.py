@@ -334,3 +334,28 @@ def test_external_jsonl_output_stays_in_private_raw_directory(data, redact):
     assert mode(log) == 0o600
     for value in ("private-extractor-value", "private-tail"):
         assert (value in log.read_text()) != redact
+
+
+@pytest.mark.parametrize("broken", [{"findings": [None]}, {"findings": [{}]}, {"started": "invalid"},
+                                     {"hosts": [None]}, {"targets": [None]},
+                                     {"hosts": [{"ip": "192.0.2.1", "ports": [{}]}]}])
+def test_bad_history_does_not_break_comparisons_or_count_towards_retention(data, broken):
+    core.save_scan(SCAN)
+    invalid = dict(SCAN, id="partial", started="2026-01-03T03:00:00")
+    invalid.update(broken)
+    path = data / "scans" / "partial.json"
+    path.write_text(json.dumps(invalid))
+    current = dict(SCAN, id="next-scan", started="2026-01-04T03:00:00")
+    core.compare_with_previous(current)
+    assert current["compared_to"]["id"] == SCAN["id"]
+    core.save_scan(current)
+    assert srv.prune(current["target_key"], 2) == 0
+    assert path.is_file()
+    assert (data / "scans" / (SCAN["id"] + ".json")).is_file()
+
+
+def test_legacy_history_can_use_the_timestamp_as_its_display_date(data):
+    previous = SCAN.copy()
+    del previous["date"]
+    core.save_scan(previous)
+    assert core.load_scan(previous["id"])["date"] == SCAN["date"]

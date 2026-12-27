@@ -101,3 +101,16 @@ def test_parameter_only_format_still_imports(local, tmp_path):
 def test_bad_structure_rejected(local, tmp_path, bad):
     with pytest.raises(SystemExit):
         import_data(tmp_path, bad)
+
+
+@pytest.mark.parametrize("old_id,expected", [("legacy\n", PROFILE["id"]), ("existing", "existing")])
+def test_reimport_by_name_preserves_only_valid_timer_ids(tmp_path, local, old_id, expected):
+    units, calls = local
+    core.save_profiles([dict(PROFILE, id=old_id)])
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(PROFILE))
+    assert server.cmd_profile_import(SimpleNamespace(file=str(path), replace=False)) == 0
+    profile, = core.load_profiles()
+    assert profile["id"] == expected
+    assert schedule(key=expected) == 0
+    assert (units / server._unit(expected)).is_file()

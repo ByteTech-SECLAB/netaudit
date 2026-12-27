@@ -619,9 +619,15 @@ def cmd_profile_import(a):
         it.setdefault("id", uuid.uuid4().hex[:10])
         _check_profile_id(it["id"])
         it.setdefault("category", "")
-        ex = next((p for p in cur if p.get("id") == it["id"] or p["name"].lower() == it["name"].lower()), None)
-        if ex:
-            ex.update({k: v for k, v in it.items() if k != "id"})
+        ex = next((p for p in cur if p.get("id") == it["id"]), None)
+        if ex is None:
+            ex = next((p for p in cur if isinstance(p.get("name"), str)
+                       and p["name"].lower() == it["name"].lower()), None)
+        if ex is not None:
+            # Zachowaj powiązanie z istniejącym timerem, o ile identyfikator jest poprawny.
+            if storage.valid_id(ex.get("id")):
+                it["id"] = ex["id"]
+            ex.update(it)
             n_upd += 1
         else:
             cur.append(it)

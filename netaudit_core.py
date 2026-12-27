@@ -116,9 +116,24 @@ def _read_scan(fd, sid):
         raise ValueError("Niepoprawny identyfikator skanu")
     with storage.reader(fd, sid + ".json") as fh:
         data = json.load(fh)
-    if (not isinstance(data, dict) or data.get("id") != sid or not isinstance(data.get("started", ""), str)
-            or not isinstance(data.get("findings", []), list)):
+    # Do porównań i limitu historii wliczaj tylko użyteczne skany.
+    if (not isinstance(data, dict) or data.get("id") != sid
+            or not isinstance(data.get("started"), str) or not isinstance(data.get("date", ""), str)
+            or not isinstance(data.get("targets"), list) or not all(isinstance(t, str) for t in data["targets"])
+            or not isinstance(data.get("findings"), list) or not isinstance(data.get("hosts"), list)):
         raise ValueError("Niepoprawny plik danych")
+    for f in data["findings"]:
+        if (not isinstance(f, dict) or not isinstance(f.get("ip"), str) or not isinstance(f.get("title"), str)
+                or not isinstance(f.get("port"), (int, str)) or f.get("sev") not in na.SEV):
+            raise ValueError("Niepoprawny plik danych")
+    for h in data["hosts"]:
+        if not isinstance(h, dict) or not isinstance(h.get("ip"), str) or not isinstance(h.get("ports", []), list):
+            raise ValueError("Niepoprawny plik danych")
+        for port in h.get("ports", []):
+            if not isinstance(port, dict) or "port" not in port or "proto" not in port:
+                raise ValueError("Niepoprawny plik danych")
+    started = dt.datetime.fromisoformat(data["started"])
+    data.setdefault("date", started.strftime("%Y-%m-%d %H:%M"))
     return data
 
 
