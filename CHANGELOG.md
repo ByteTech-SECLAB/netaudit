@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Import profili odrzuca błędne listy parametrów przed zapisaniem zmian. Starsze profile z takimi błędami pozostają widoczne na liście w aplikacji i w terminalu.
 - Wolne odpowiedzi HTTP i SMTP mają łączny limit czasu. Analiza dużych lub uszkodzonych stron, skryptów i list katalogów ma ograniczenia rozmiaru i liczby elementów.
 - Niepoprawne wersje produktów i bibliotek, kodowania znaków, odnośniki oraz błędne odpowiedzi InternetDB nie przerywają zapisu pozostałych wyników.
 - Aktualizacja bazy ogranicza rozmiar danych podczas pobierania i rozpakowywania plików NVD, KEV, EPSS i dat końca wsparcia.

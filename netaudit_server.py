@@ -137,6 +137,8 @@ def find_profile(key):
 
 def check_params(p):
     """Dopasowuje parametry profilu do serwera (brak narzędzi = łagodniejszy wariant z ostrzeżeniem)."""
+    if not core.valid_profile_lists(p):
+        raise ValueError("Niepoprawny format profilu.")
     p = dict(BASE_PARAMS, **p)
     warn = []
     if p.get("mail"):
@@ -562,8 +564,9 @@ def cmd_profiles(a):
     timers = scheduled()
     rows = []
     for p in sorted(profs, key=lambda p: (p.get("category", ""), p["name"].lower())):
-        pp = p.get("params", {})
-        rows.append((p.get("id", ""), p["name"], p.get("category", ""), " ".join(pp.get("targets", []))[:40],
+        pp = p.get("params")
+        targets = " ".join(pp.get("targets", []))[:40] if core.valid_profile_lists(pp) else T("Niepoprawny format profilu.")
+        rows.append((p.get("id", ""), p["name"], p.get("category", ""), targets,
                      p.get("last_run", "") or "-", timers.get(p.get("id"), {}).get("calendar", "-")))
     hdr = (T("ID"), T("Nazwa"), T("Kategoria"), T("Cele"), T("Ostatni skan"), T("Harmonogram"))
     w = [max(len(str(r[i])) for r in rows + [hdr]) for i in range(6)]
@@ -606,14 +609,11 @@ def cmd_profile_import(a):
     cur = [] if a.replace else core.load_profiles()
     n_new = n_upd = 0
     for it in items:
-        if not isinstance(it, dict):
+        if not isinstance(it, dict) or not core.valid_profile_lists(it.get("params", it)):
             raise SystemExit(T("[!] Niepoprawny format profilu."))
         if "params" not in it:                       # sam słownik parametrów (np. z eksportu skanu)
-            targets = it.get("targets", [])
-            if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
-                raise SystemExit(T("[!] Niepoprawny format profilu."))
-            it = {"name": it.get("name") or " ".join(targets), "params": it}
-        if not isinstance(it["params"], dict) or not isinstance(it.get("category", ""), str):
+            it = {"name": it.get("name") or " ".join(it.get("targets", [])), "params": it}
+        if not isinstance(it.get("category", ""), str):
             raise SystemExit(T("[!] Niepoprawny format profilu."))
         _check_profile_name(it.get("name"))
         it.setdefault("id", uuid.uuid4().hex[:10])
