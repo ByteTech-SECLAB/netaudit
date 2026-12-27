@@ -64,3 +64,72 @@ def test_repeated_unclosed_tags_and_banner_prefixes(web_server):
     rule = fp.RULES_BY_ID["mikrotik"]
     assert not fp._match(rule, response)
     assert fp._match(rule, dict(response, body="mikrotik.com/software/routeros"))
+
+
+def test_redirect_scope(web_server):
+    other, outside = web_server({"/": (200, {}, b"<title>Other</title>")})
+    base, seen = web_server({
+        "/": (302, {"Location": other + "/"}, b""),
+        "/safe": (302, {"Location": "/ok"}, b""),
+        "/ok": (200, {}, b"same origin"),
+        "/app.js": (302, {"Location": other + "/"}, b""),
+    })
+    assert fp.fetch(base)["status"] == 302
+    assert fp.fetch(base + "/safe")["body"] == "same origin"
+    assert ex.raw(base + "/safe")["status"] == 302
+    assert not fp.fingerprint_url(base)
+    assert not ex.check(base)
+    ex.scan_client_code(base, '<script src="/app.js"></script>')
+    assert "/app.js" in seen and not outside
+
+
+@pytest.mark.parametrize("fetch", [fp.fetch, ex.raw])
+@pytest.mark.parametrize("phase", ["headers", "body", "error", "chunked"])
+def test_elapsed_timeout_covers_whole_response(fetch, phase, web_server):
+    import time
+
+    def slow(handler):
+        start = b"HTTP/1.1 200 OK\r\n"
+        if phase == "error":
+            start = b"HTTP/1.1 404 Not Found\r\n"
+        if phase == "chunked":
+            start += b"Transfer-Encoding: chunked\r\n\r\n"
+        elif phase != "headers":
+            start += b"Content-Length: 40\r\n\r\n"
+        try:
+            handler.wfile.write(start)
+            for _ in range(40):
+                handler.wfile.write(b"x")
+                time.sleep(.04)
+        except OSError:
+            pass
+
+    base, _ = web_server({"/": slow})
+    start = time.monotonic()
+    assert fetch(base, timeout=.2) is None
+    assert time.monotonic() - start < 1
+
+
+@pytest.mark.parametrize("module", ["fingerprint", "exposure"])
+def test_cancel_before_first_response(web_server, module):
+    import time
+    arrived = threading.Event()
+    release = threading.Event()
+
+    def hold(handler):
+        arrived.set()
+        release.wait(3)
+
+    base, seen = web_server({"/": hold})
+    hosts = {"one": {"ip": "127.0.0.1", "ports": []}}
+    endpoints = lambda h: [(80, [base])]  # noqa: E731
+    start = time.monotonic()
+    try:
+        if module == "fingerprint":
+            fp.fingerprint_hosts(hosts, endpoints, cancelled=arrived.is_set)
+        else:
+            ex.check_hosts(hosts, {}, endpoints, lambda ip: False, cancelled=arrived.is_set)
+        assert arrived.is_set() and time.monotonic() - start < 1.5
+        assert seen == ["/"]
+    finally:
+        release.set()

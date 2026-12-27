@@ -32,6 +32,7 @@ import netaudit_cvedb as cdb  # noqa: E402
 import netaudit_external as ext  # noqa: E402
 import netaudit_fingerprint as fp  # noqa: E402
 import netaudit_exposure as exq  # noqa: E402
+import netaudit_net as net
 import netaudit_maildns as md  # noqa: E402
 import netaudit_subdomains as sd  # noqa: E402
 
@@ -329,6 +330,7 @@ class ScanJob(threading.Thread):
         self.on_line, self.on_progress, self.on_done = on_line, on_progress, on_done
         self.proc = None
         self.cancelled = False
+        self.scope = net.ScanScope(params.get("targets", []), params.get("exclude", []))
         self.id = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         self.raw = os.path.join(RAW_DIR, self.id)
         self.logbuf = [f"NetAudit {na.VERSION} – skan rozpoczęty {dt.datetime.now():%Y-%m-%d %H:%M:%S}\n"]
@@ -581,6 +583,7 @@ class ScanJob(threading.Thread):
 
             self._scan_sites(hosts)
             views = na.web_views(hosts)
+            web = {k: h for k, h in views.items() if not self.scope.excluded(h["ip"], h.get("target_name"))}
 
             # --- rozpoznawanie produktów (jak atakujący) i widok Shodana
             detections, shodan = {}, {}
@@ -588,7 +591,7 @@ class ScanJob(threading.Thread):
                 self._ui(self.on_progress, "Rozpoznawanie produktów na stronach WWW…", None)
                 self._log("Rozpoznawanie produktów (strony WWW i nierozpoznane porty):")
                 t0 = time.time()
-                detections = fp.fingerprint_hosts(views, None, lambda: self.cancelled, log=self._log)
+                detections = fp.fingerprint_hosts(web, None, lambda: self.cancelled, log=self._log)
                 if self.cancelled:
                     raise JobCancelled()
                 n = sum(1 for v in detections.values() for d in v)
@@ -599,7 +602,7 @@ class ScanJob(threading.Thread):
                 self._ui(self.on_progress, "Sprawdzanie listowania katalogów i wystawionych plików…", None)
                 self._log("Listowanie katalogów i wystawione pliki:")
                 t0 = time.time()
-                exposure = exq.check_hosts(views, detections, fp.endpoints,
+                exposure = exq.check_hosts(web, detections, fp.endpoints,
                                            lambda ip: p.get("public", True) and na.is_public(ip),
                                            lambda: self.cancelled, log=self._log,
                                            mask=p.get("redact", True))
@@ -738,7 +741,7 @@ class ScanJob(threading.Thread):
         out = md.check_domains(domains, servers=servers, relay=p.get("mail_relay", False),
                                extra_selectors=p.get("dkim_selectors") or [],
                                exposed=lambda ip: na.host_exposed(ip, ctx, p.get("public", True)),
-                               cancelled=lambda: self.cancelled, log=self._log, dns_hosts=dns_hosts)
+                               cancelled=lambda: self.cancelled, log=self._log, dns_hosts=dns_hosts, scope=self.scope)
         self._log(f"Czas etapu: {fmt_duration(time.time() - t0)}")
         if self.cancelled:
             raise JobCancelled()
@@ -769,7 +772,7 @@ class ScanJob(threading.Thread):
             t0 = time.time()
             try:
                 res = sd.discover(domain, own, sources, [], RAW_DIR, scans, servers or None,
-                                  log=lambda m: self._log("  " + m), cancelled=lambda: self.cancelled)
+                                  log=lambda m: self._log("  " + m), cancelled=lambda: self.cancelled, scope=self.scope)
             except sd.Cancelled:
                 raise JobCancelled() from None
             except ValueError as e:              # the rest of the scan is still worth saving

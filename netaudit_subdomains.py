@@ -26,6 +26,7 @@ import urllib.request
 import uuid
 
 import netaudit_maildns as md
+import netaudit_net as net
 from netaudit_i18n import NT
 
 try:
@@ -124,7 +125,7 @@ def parse_import(text, domain):
     return sorted({n for n in (in_domain(x, domain) for x in found) if n})
 
 
-def names_from_axfr(domain, res, log, axfr=md.axfr_test):
+def names_from_axfr(domain, res, log, axfr=md.axfr_test, scope=net.DEFAULT_SCOPE):
     try:
         servers = res.ns(domain)
     except md.DNSError as e:
@@ -136,6 +137,8 @@ def names_from_axfr(domain, res, log, axfr=md.axfr_test):
         except md.DNSError:
             continue
         for ip in ips[:2]:
+            if not scope.allows_dns(ip, host):
+                continue
             r = axfr(ip, domain)
             if r["status"] == "allowed":
                 log(f"Transfer strefy: serwer {NT(host)} oddał całą strefę. To błąd konfiguracji, "
@@ -282,7 +285,7 @@ def sort_rows(rows):
 # ---------------------------------------------------------------------------
 def discover(domain, own=(), sources=("dict", "axfr", "scans"), imported=(), raw_dir="", scans=(), servers=None,
              log=lambda m: None, progress=lambda frac: None, cancelled=lambda: False, res=None, resolve=lookup,
-             ct=names_from_ct, axfr=md.axfr_test):
+             ct=names_from_ct, axfr=md.axfr_test, scope=net.DEFAULT_SCOPE):
     """Search one domain. Returns {"domain", "date", "sources", "rows": [...], "warnings": [...]}; a row has
     name, addrs, cnames, status, note, sources. Raises ValueError when DNS does not confirm the domain."""
     warnings = []
@@ -326,7 +329,7 @@ def discover(domain, own=(), sources=("dict", "axfr", "scans"), imported=(), raw
             warn(f"Rekordy {kind}: błąd DNS ({NT(str(e))})")
     check()
     if "axfr" in sources:
-        add(names_from_axfr(domain, res, log, axfr), "axfr")
+        add(names_from_axfr(domain, res, log, axfr, scope), "axfr")
         check()
     if "scans" in sources:
         log(f"Poprzednie skany: {add(names_from_scans(raw_dir, scans), 'scans')}")

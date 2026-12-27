@@ -131,8 +131,9 @@ def test_at_most_two_sites_at_once_on_one_address(monkeypatch, tmp_path, module)
 
 
 @pytest.fixture
-def web():
+def web(monkeypatch):
     """Two virtual hosts on one local server; only b.example.com exposes a file with a password."""
+    monkeypatch.setenv("no_proxy", "a.example.com,b.example.com")
     seen = []
 
     class Handler(BaseHTTPRequestHandler):

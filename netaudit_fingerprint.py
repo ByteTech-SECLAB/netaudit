@@ -12,7 +12,7 @@ Ten moduł robi to samo dla stron WWW wykrytych przez nmapa i ocenia:
 Na każdą stronę WWW wysyłane są 1–3 zapytania (strona główna + ewentualnie jedno pobranie wersji).
 Opcjonalnie: dane Shodan InternetDB dla adresów publicznych – to, co widzą masowe skanery.
 """
-import concurrent.futures as cf
+import http.client
 import json
 import re
 import ssl
@@ -20,6 +20,7 @@ import threading
 import urllib.error
 import urllib.request
 
+import netaudit_net as net
 from netaudit_cvedb import cve_rows, valid_version
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -189,22 +190,74 @@ def _ctx():
     return c
 
 
-_OPENER = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ctx()))
+_TLS = _ctx()
+
+
+class _Response(urllib.request.HTTPErrorProcessor):
+    # Obsługujemy statusy i przekierowania sami. Domyślna obsługa przekierowania
+    # w urllib odczytuje całe ciało odpowiedzi przed pobraniem nowego adresu.
+    def http_response(self, request, response):
+        return response
+
+    https_response = http_response
+
+
+class _Transport(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def __init__(self, deadline):
+        super().__init__(context=_TLS)
+        self.deadline = deadline
+
+    def _open(self, req, cls, **options):
+        def connect(host, **kwargs):
+            connection = cls(host, **kwargs)
+            ip = net.web_ip.get()
+            if ip and not req.has_proxy() and not req._tunnel_host:
+                # Nie rozwiązuj nazwy ponownie. Host i SNI wciąż odpowiadają nazwie strony.
+                create = connection._create_connection
+                connection._create_connection = lambda addr, *a, **k: create((ip, addr[1]), *a, **k)
+
+            def response(sock, *args, **kw):
+                self.deadline.watch(sock)
+                return http.client.HTTPResponse(sock, *args, **kw)
+
+            connection.response_class = response
+            return connection
+        return self.do_open(connect, req, **options)
+
+    def http_open(self, req):
+        return self._open(req, http.client.HTTPConnection)
+
+    def https_open(self, req):
+        return self._open(req, http.client.HTTPSConnection, context=_TLS)
+
+
+def read_http(url, timeout, limit, follow=False):
+    if not net.origin(url) or limit < 0:
+        return None
+    try:
+        with net.Deadline(timeout, net.web_cancelled.get()) as deadline:
+            opener = urllib.request.build_opener(_Transport(deadline), _Response())
+            for _ in range(6):
+                req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+                with opener.open(req, timeout=deadline.remaining()) as r:
+                    if follow and r.status in (301, 302, 303, 307, 308):
+                        target = net.local_url(url, r.headers.get("Location"))
+                        if target:
+                            url = target
+                            continue
+                        return r.status, r.headers, b"", url
+                    raw = r.read(limit)
+                    deadline.remaining()
+                    return r.status, r.headers, raw, url
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
 
 
 def fetch(url, timeout=6, limit=512 * 1024):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
-    try:
-        r = _OPENER.open(req, timeout=timeout)
-        status, headers, raw, final = r.status, r.headers, r.read(limit), r.geturl()
-    except urllib.error.HTTPError as e:
-        status, headers, final = e.code, e.headers, url
-        try:
-            raw = e.read(limit)
-        except Exception:  # noqa: BLE001
-            raw = b""
-    except Exception:  # noqa: BLE001
+    result = read_http(url, timeout, limit, follow=True)
+    if not result:
         return None
+    status, headers, raw, final = result
     charset = "utf-8"
     m = re.search(r"""charset\s*=\s*["']?([\w-]{1,40})""", headers.get("Content-Type", "") or "", I)
     if m:
@@ -384,30 +437,23 @@ def fingerprint_hosts(hosts, endpoints_fn=None, cancelled=lambda: False, workers
 
     def visit(key, url, diag):
         with limit[hosts[key]["ip"]]:
-            return fingerprint_url(url, diag)
+            return [] if cancelled() else fingerprint_url(url, diag)
 
     if not jobs:
         return res
-    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
-        diags = {}
-        futs = {}
-        for ip, pid, url in jobs:
-            diags[(ip, pid)] = []
-            futs[ex.submit(visit, ip, url, diags[(ip, pid)])] = (ip, pid)
-        for fut in cf.as_completed(futs):
-            if cancelled():
-                ex.shutdown(wait=False, cancel_futures=True)
-                break
-            ip, pid = futs[fut]
-            try:
-                for d in fut.result():
-                    d["port"] = pid
-                    res.setdefault(ip, []).append(d)
-            except Exception as e:  # noqa: BLE001
-                diags[(ip, pid)].append(f"błąd: {e}")
-            if log:
-                for line in diags[(ip, pid)]:
-                    log(f"  [rozpoznawanie] {line}")
+    diags = [[] for _ in jobs]
+    tasks = [(hosts[key]["ip"], visit, (key, url, diags[i])) for i, (key, pid, url) in enumerate(jobs)]
+    for i, fut in net.completed_jobs(tasks, workers, cancelled):
+        ip, pid, _ = jobs[i]
+        try:
+            for d in fut.result():
+                d["port"] = pid
+                res.setdefault(ip, []).append(d)
+        except Exception as e:  # noqa: BLE001
+            diags[i].append(f"błąd: {e}")
+        if log:
+            for line in diags[i]:
+                log(f"  [rozpoznawanie] {line}")
     if log:
         for ip, ds in res.items():
             for d in ds:
