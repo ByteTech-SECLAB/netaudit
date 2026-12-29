@@ -68,6 +68,9 @@ IDs accept 1 to 200 ASCII letters, digits, hyphens and underscores. NetAudit che
 
 Built-in web checks reject redirects and scripts that change the scheme, host or port.
 Both Nuclei profiles require IP targets and disable all HTTP redirects, including redirects on the same host.
+Full TLS checks with testssl.sh are limited to 8 per IP address across all names and 64 per scan.
+The time limits are 3 minutes per check and 15 minutes for the TLS stage. If work is skipped or times out,
+the report is marked incomplete and the log identifies the affected checks.
 For non-public MX and NS destinations, SMTP, zone transfer and DNS recursion checks require an explicit IP address or network in the scan targets. Exclusions take priority.
 A domain name or the `--own` list alone does not authorize connections to internal networks. The standalone `subdomains` command skips non-public name servers for zone transfers.
 

@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Pełne testy TLS mają limity liczby zadań i czasu. Pominięte lub przerwane testy oznaczają niepełny skan.
 - Nieprawidłowy procent w rekordzie DMARC nie przerywa sprawdzania domen. Program zapisuje wyniki dla pozostałych domen i odnotowuje błędy w dzienniku.
 - Program wyłącza przekierowania HTTP w obu profilach Nuclei, aby nie wysyłać żądań na wykluczone adresy.
 - Nazwy wykluczone obowiązują również dla IPv6. Rekordy wykluczonych hostów i witryn są pomijane przed analizą i zapisem historii.

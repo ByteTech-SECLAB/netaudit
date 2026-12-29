@@ -68,6 +68,9 @@ Opcje `scan`:
 
 Wbudowane testy WWW odrzucają przekierowania i skrypty zmieniające protokół, host lub port.
 Oba profile Nuclei wymagają wskazania adresu IP i wyłączają wszystkie przekierowania HTTP, również w obrębie tego samego hosta.
+Pełne testy TLS z testssl.sh mają limit 8 na adres IP łącznie dla wszystkich nazw i 64 na skan.
+Limit czasu wynosi 3 minuty na test i 15 minut na cały etap TLS. Po pominięciu testów lub wyczerpaniu czasu
+raport jest oznaczony jako niepełny, a szczegóły trafiają do dziennika.
 Dla adresów niepublicznych z rekordów MX i NS testy SMTP, transferu strefy i rekursji DNS wymagają jawnego wskazania adresu IP lub sieci w celach skanu. Wykluczenia mają pierwszeństwo.
 Sama nazwa domeny ani lista `--own` nie upoważniają do połączeń z siecią wewnętrzną. Polecenie `subdomains` pomija niepubliczne serwery przy transferze strefy.
 
