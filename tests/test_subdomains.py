@@ -239,6 +239,19 @@ def test_search_can_be_stopped(resolver):
         search(resolver, cancelled=lambda: True)
 
 
+def test_certificate_source_receives_cancellation(resolver, monkeypatch):
+    stop = threading.Event()
+
+    def service(domain, *, cancelled):
+        stop.set()
+        assert cancelled()
+        raise sd.Cancelled()
+
+    monkeypatch.setattr(sd, "names_from_ct", service)
+    with pytest.raises(sd.Cancelled):
+        search(resolver, sources=("ct",), cancelled=stop.is_set)
+
+
 def test_invalid_own_address():
     with pytest.raises(ValueError, match="10.0.0.999"):
         sd.parse_own("10.0.0.1, 10.0.0.999")
