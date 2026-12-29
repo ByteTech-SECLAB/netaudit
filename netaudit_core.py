@@ -464,6 +464,14 @@ class ScanJob(threading.Thread):
             return ["--dns-servers", p["dns_server"]]
         return []
 
+    def _exclusions(self, v6):
+        addresses = self.scope.exclusion_addresses()
+        if addresses is None:
+            raise ValueError("Nie można potwierdzić wszystkich wykluczeń. Skan został zatrzymany.")
+        values = [e for e in self.p["exclude"] if is_name(e) or is_v6(e) == v6]
+        values.extend(sorted(str(ip) for ip in addresses if (ip.version == 6) == v6))
+        return list(dict.fromkeys(values))
+
     def _tcp_cmd(self, xml, v6=False, only_ports=None):
         """only_ports: known open web ports, for another name on an address that was already scanned."""
         p = self.p
@@ -506,7 +514,7 @@ class ScanJob(threading.Thread):
             cmd += ["-O", "--osscan-limit"]
         if p.get("script_timeout"):
             cmd += ["--script-timeout", p["script_timeout"]]
-        excl = [e for e in p["exclude"] if is_v6(e) == v6]
+        excl = self._exclusions(v6)
         if excl:
             cmd += ["--exclude", ",".join(excl)]
         return cmd
@@ -542,7 +550,7 @@ class ScanJob(threading.Thread):
             ucmd += self._dns()
             if self.pn:
                 ucmd.append("-Pn")
-            excl = [e for e in p["exclude"] if not is_v6(e)]
+            excl = self._exclusions(False)
             if excl:
                 ucmd += ["--exclude", ",".join(excl)]
             phases.append(("SNMP i IPMI (UDP)", ucmd + t4, xml))
@@ -568,7 +576,7 @@ class ScanJob(threading.Thread):
                             self._tcp_cmd(xml, v6=v6, only_ports=ports) + others)
             try:
                 if rc == 0:
-                    na.parse_nmap_xml(xml, hosts)
+                    na.parse_nmap_xml(xml, hosts, scope=self.scope)
             except (OSError, ET.ParseError):
                 rc = 1
             if rc != 0:
@@ -641,6 +649,9 @@ class ScanJob(threading.Thread):
         mail_only = not p["targets"] and bool(mail_domains(p))
         ctx = p.get("context", "auto")
         try:
+            if self.scope.exclusion_addresses() is None:
+                self._fail("Nie można potwierdzić wszystkich wykluczeń. Skan został zatrzymany.")
+                return
             phases = self.build_phases()
             for i, (label, cmd, _) in enumerate(phases, 1):
                 rc = self._exec(f"Etap {i} z {len(phases)}: {label}", cmd)
@@ -651,7 +662,7 @@ class ScanJob(threading.Thread):
             hosts = {}
             for _, _, xml in phases:
                 if os.path.exists(xml):
-                    na.parse_nmap_xml(xml, hosts)
+                    na.parse_nmap_xml(xml, hosts, scope=self.scope)
             if not hosts and not mail_only:
                 hint = ("Żaden host nie odpowiedział na wykrywanie (ping, porty 80/443). Jeśli wiesz, że host działa – "
                         "zwłaszcza przy skanie z internetu – ustaw w polu „Hosty” opcję „Zawsze skanuj (pomiń ping, -Pn)”.") \
@@ -675,8 +686,8 @@ class ScanJob(threading.Thread):
                     return
 
             self._scan_sites(hosts)
-            views = na.web_views(hosts)
-            web = {k: h for k, h in views.items() if not self.scope.excluded(h["ip"], h.get("target_name"))}
+            views = {k: h for k, h in na.web_views(hosts).items()
+                     if not self.scope.excluded(h["ip"], h.get("target_name"))}
 
             # --- rozpoznawanie produktów (jak atakujący) i widok Shodana
             detections, shodan = {}, {}
@@ -684,7 +695,7 @@ class ScanJob(threading.Thread):
                 self._ui(self.on_progress, "Rozpoznawanie produktów na stronach WWW…", None)
                 self._log("Rozpoznawanie produktów (strony WWW i nierozpoznane porty):")
                 t0 = time.time()
-                detections = fp.fingerprint_hosts(web, None, lambda: self.cancelled, log=self._log)
+                detections = fp.fingerprint_hosts(views, None, lambda: self.cancelled, log=self._log)
                 if self.cancelled:
                     raise JobCancelled()
                 n = sum(1 for v in detections.values() for d in v)
@@ -695,7 +706,7 @@ class ScanJob(threading.Thread):
                 self._ui(self.on_progress, "Sprawdzanie listowania katalogów i wystawionych plików…", None)
                 self._log("Listowanie katalogów i wystawione pliki:")
                 t0 = time.time()
-                exposure = exq.check_hosts(web, detections, fp.endpoints,
+                exposure = exq.check_hosts(views, detections, fp.endpoints,
                                            lambda ip: p.get("public", True) and na.is_public(ip),
                                            lambda: self.cancelled, log=self._log,
                                            mask=p.get("redact", True))
@@ -716,7 +727,7 @@ class ScanJob(threading.Thread):
             extra_jobs = []
             testssl = p.get("tls") == "testssl" and ext.testssl_path()
             nuclei = p.get("nuclei", "off") != "off" and ext.nuclei_path()
-            full = {k: h for k, h in web.items() if wants_full_tests(p, h)}
+            full = {k: h for k, h in views.items() if wants_full_tests(p, h)}
             if (testssl or nuclei) and p.get("full_names") is not None:
                 self._log("Pełne testy (testssl, nuclei) tylko dla wybranych: " + (", ".join(p["full_names"]) or "–"))
                 seen = {(h.get("target_name") or "").lower() for h in full.values()} | {h["ip"] for h in full.values()}

@@ -817,6 +817,7 @@
 "Skan zakończony": "Scan finished",
 "Skan zakończony: ": "Scan finished: ",
 "Skan został zatrzymany.": "The scan was stopped.",
+"Nie można potwierdzić wszystkich wykluczeń. Skan został zatrzymany.": "Could not verify all exclusions. The scan was stopped.",
 "Skaner bezpieczeństwa sieci i serwerów": "Network and server security scanner",
 "Skaner bezpieczeństwa sieci lokalnej i serwerów": "Local network and server security scanner",
 "Skanowanie": "Scanning",
