@@ -298,6 +298,15 @@ def test_cli_rejects_large_import_before_discovery(cli, tmp_path, monkeypatch):
         cli("subdomains", D, "--import", str(path))
 
 
+def test_cli_rejects_zone_over_limit_before_discovery(cli, tmp_path, monkeypatch):
+    monkeypatch.setattr(sd, "MAX_NAMES", 1)
+    monkeypatch.setattr(sd, "discover", lambda *a, **k: pytest.fail("unexpected discovery"))
+    path = tmp_path / "test.zone"
+    path.write_text("$TTL 3600\none IN A 192.0.2.1\ntwo IN A 192.0.2.2\n")
+    with pytest.raises(SystemExit):
+        cli("subdomains", D, "--import", str(path))
+
+
 def test_cli_lists_names_and_remembers_addresses(cli, capsys, tmp_path):
     i18n.set_lang("pl")
     assert cli("subdomains", D, "--own", "203.0.113.0/28") == 0

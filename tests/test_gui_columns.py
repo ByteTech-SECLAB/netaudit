@@ -41,6 +41,19 @@ def window(app, tmp_path, monkeypatch):
         w.destroy()
 
 
+def test_zone_over_limit_is_rejected_before_starting_a_job(window, monkeypatch):
+    pytest.importorskip("dns")
+    w = window()
+    errors = []
+    monkeypatch.setattr(w, "error", errors.append)
+    monkeypatch.setattr(gui.sd, "MAX_NAMES", 1)
+    monkeypatch.setattr(gui, "save_settings", lambda *a, **k: pytest.fail("unexpected save"))
+    w.d_domain.set_text("example.com")
+    w.set_domain_file(("test.zone", "$TTL 3600\none IN A 192.0.2.1\ntwo IN A 192.0.2.2\n"))
+    w.on_domain_search()
+    assert len(errors) == 1 and not w.d_job
+
+
 def test_every_table_column_can_be_resized_and_moved(window):
     w = window()
     assert len(w.tables) == 8

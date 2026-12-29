@@ -560,6 +560,8 @@
 "Nie sprawdzaj": "Don’t check",
 "Nie udało się odczytać pliku strefy: ": "Could not read the zone file: ",
 "Plik z nazwami lub strefą DNS przekracza limit 5 MiB.": "The name list or DNS zone file exceeds the 5 MiB limit.",
+"Import stref DNS nie obsługuje dyrektyw $GENERATE i $INCLUDE.": "DNS zone import does not support $GENERATE or $INCLUDE directives.",
+"Przekroczono limit importowanych nazw: ": "Too many imported names. Limit: ",
 "Nie udało się odczytać pliku: ": "Could not read the file: ",
 "Nie udało się otworzyć skanu: ": "Could not open the scan: ",
 "Nie udało się zaktualizować bazy CVE: ": "Could not update the CVE database: ",
