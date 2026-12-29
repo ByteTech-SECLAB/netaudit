@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ### Fixed
 
+- NetAudit disables redirects in both Nuclei profiles to keep checks on the approved IP targets.
 - Hostname exclusions also apply to IPv6. Excluded host and site records are omitted before analysis and history storage.
 - Connection checks honour hostname aliases and multi-octet IPv4 exclusions. Incomplete exclusions block follow-up connections.
 - DNS zone import stops above 2,000 record changes and rejects $GENERATE and $INCLUDE. Plain lists accept up to 2,000 distinct names.

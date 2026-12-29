@@ -67,6 +67,7 @@ Opcje `scan`:
 - `-v`: pełny log nmapa na ekranie.
 
 Wbudowane testy WWW odrzucają przekierowania i skrypty zmieniające protokół, host lub port.
+Oba profile Nuclei wymagają wskazania adresu IP i wyłączają wszystkie przekierowania HTTP, również w obrębie tego samego hosta.
 Dla adresów niepublicznych z rekordów MX i NS testy SMTP, transferu strefy i rekursji DNS wymagają jawnego wskazania adresu IP lub sieci w celach skanu. Wykluczenia mają pierwszeństwo.
 Sama nazwa domeny ani lista `--own` nie upoważniają do połączeń z siecią wewnętrzną. Polecenie `subdomains` pomija niepubliczne serwery przy transferze strefy.
 

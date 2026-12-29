@@ -41,3 +41,15 @@ def test_only_literal_allowed_endpoints_are_written_and_skips_are_visible(tmp_pa
     assert len(set(paths)) == 2
     assert [path.read_text() for path in paths] == ["https://192.0.2.1:443\n", "https://[2001:db8::1]:443\n"]
     assert len(messages) == 1 and "demo.example" in messages[0]
+
+
+@pytest.mark.parametrize("profile", ["quick", "full"])
+def test_redirects_disabled_for_every_external_web_job(tmp_path, profile):
+    hosts = {"v4": host("192.0.2.1"), "v6": host("2001:db8::1"), "skip": host("192.0.2.2")}
+    scope = ScanScope(exclude=["192.0.2.2"])
+    jobs = external.plan_nuclei(hosts, str(tmp_path), "unused", profile=profile, scope=scope)
+    assert len(jobs) == 2
+    for _, cmd, _ in jobs:
+        assert cmd.count("-dr") == 1
+        assert not {"-fr", "-follow-redirects", "-fhr", "-follow-host-redirects"}.intersection(cmd)
+        assert "192.0.2.2" not in Path(cmd[cmd.index("-l") + 1]).read_text()

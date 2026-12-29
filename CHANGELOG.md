@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Program wyłącza przekierowania HTTP w obu profilach Nuclei, aby nie wysyłać żądań na wykluczone adresy.
 - Nazwy wykluczone obowiązują również dla IPv6. Rekordy wykluczonych hostów i witryn są pomijane przed analizą i zapisem historii.
 - Wykluczenia weryfikowane przed połączeniami obejmują aliasy nazw oraz zakresy w wielu oktetach IPv4. Niepełne wykluczenia blokują dalsze połączenia.
 - Import stref DNS przerywa przetwarzanie po przekroczeniu 2000 operacji, wyklucza dyrektywy $GENERATE i $INCLUDE oraz ogranicza listy do 2000 różnych nazw.
