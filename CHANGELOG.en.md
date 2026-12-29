@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ### Fixed
 
+- The console displays control characters in messages as text and preserves the summary layout.
 - Nuclei receives only permitted IP addresses. Skipped named sites are recorded in the log.
 - Masked evidence retains metadata without the contents of CSV, TSV, SQL and PGP exports.
 - Evidence masking covers tables with private columns, SQL data, space-delimited settings and PGP private keys.
