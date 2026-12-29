@@ -559,6 +559,7 @@
 "Nie kasuj go (wróci przy aktualizacji aplikacji) – zablokuj regułą w vhoście Apache: <code>&lt;FilesMatch \"\\.(config|ini|sql|dist|bak)$\"&gt; Require all denied &lt;/FilesMatch&gt;</code>, potem <code>apachectl configtest &amp;&amp; systemctl reload apache2</code>. Sprawdź: <code>curl -skI https://NAZWA/web.config</code> → 403.": "Don't delete it (it will come back with the next application update) – block it with a rule in the Apache vhost: <code>&lt;FilesMatch \"\\.(config|ini|sql|dist|bak)$\"&gt; Require all denied &lt;/FilesMatch&gt;</code>, then <code>apachectl configtest &amp;&amp; systemctl reload apache2</code>. Check: <code>curl -skI https://NAME/web.config</code> → 403.",
 "Nie sprawdzaj": "Don’t check",
 "Nie udało się odczytać pliku strefy: ": "Could not read the zone file: ",
+"Plik z nazwami lub strefą DNS przekracza limit 5 MiB.": "The name list or DNS zone file exceeds the 5 MiB limit.",
 "Nie udało się odczytać pliku: ": "Could not read the file: ",
 "Nie udało się otworzyć skanu: ": "Could not open the scan: ",
 "Nie udało się zaktualizować bazy CVE: ": "Could not update the CVE database: ",
