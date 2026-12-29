@@ -61,6 +61,7 @@ def slow_service(monkeypatch, request, tmp_path):
                             "-addext", "subjectAltName=IP:127.0.0.1"],
                            check=True, capture_output=True, timeout=15)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(cert, key)
             srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
             monkeypatch.setenv("SSL_CERT_FILE", str(cert))
