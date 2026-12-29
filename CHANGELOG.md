@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Pobieranie baz, dat końca wsparcia i danych InternetDB ma wspólny limit czasu na nagłówki i treść każdej odpowiedzi. Odczyt można przerwać.
 - Import pomija nieprawidłowe pola CPE, a porównywanie wersji obejmuje limity także dla istniejących baz.
 - Niepoprawne oceny CVSS w nowych i istniejących bazach są oznaczane jako nieznane. Zachowujemy informacje o KEV.
 - Konsola pokazuje znaki sterujące w komunikatach jako tekst i zachowuje układ podsumowania.

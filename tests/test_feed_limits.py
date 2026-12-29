@@ -24,7 +24,7 @@ class Response(io.BytesIO):
 @pytest.mark.parametrize("size", [None, 0, 1, 200])
 def test_download_enforces_actual_bytes(tmp_path, monkeypatch, size):
     response = Response(b"a" * 200, size)
-    monkeypatch.setattr(db.urllib.request, "urlopen", lambda *a, **k: response)
+    monkeypatch.setattr(db.net, "_open_service", lambda *a, **k: response)
     monkeypatch.setattr(db, "MAX_DOWNLOAD", 100)
     dest = tmp_path / "feed"
     with pytest.raises(ValueError, match="limit"):
@@ -65,7 +65,7 @@ def test_optional_feed_size_failure_preserves_previous_data(tmp_path, monkeypatc
     """)
     epss = b"cve,epss,percentile\n" + b"test,0,0\n" * 50
     responses = iter([gzip.compress(epss), b" " * 128 + b'{"vulnerabilities":[]}', b" " * 128 + b"[]"])
-    monkeypatch.setattr(db.urllib.request, "urlopen", lambda *a, **kw: Response(next(responses)))
+    monkeypatch.setattr(db.net, "_open_service", lambda *a, **kw: Response(next(responses)))
     monkeypatch.setattr(db, "EPSS_URLS", ["https://example.com/epss"])
     monkeypatch.setattr(db, "EOL_SLUGS", ["example"])
     for key in ["MAX_EPSS", "MAX_KEV", "MAX_EOL"]:
@@ -102,7 +102,7 @@ def database(tmp_path, monkeypatch):
         assert req.full_url.startswith("https://example.com/")
         return Response(feeds[req.full_url.rsplit("/", 1)[1]])
 
-    monkeypatch.setattr(db.urllib.request, "urlopen", get)
+    monkeypatch.setattr(db.net, "_open_service", get)
     return path, feeds
 
 

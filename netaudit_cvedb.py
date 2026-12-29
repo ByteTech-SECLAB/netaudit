@@ -12,7 +12,7 @@ Dopasowanie wykrytych wersji do CVE odbywa się lokalnie w SQLite, więc podczas
 Pobieranie respektuje zmienne https_proxy / HTTPS_PROXY (np. jeśli chcesz ściągać przez VPN).
 """
 import codecs
-from contextlib import closing
+from contextlib import closing, contextmanager
 import csv
 import datetime as dt
 import gzip
@@ -23,6 +23,7 @@ import sqlite3
 import tempfile
 import urllib.request
 
+import netaudit_net as net
 import netaudit_storage as storage
 
 DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "netaudit")
@@ -180,6 +181,8 @@ def _chunks(stream, limit, chunk_size, cancelled=lambda: False):
         if cancelled():
             raise Cancelled()
         chunk = stream.read(min(chunk_size, limit - total + 1))
+        if cancelled():
+            raise Cancelled()
         if not chunk:
             return
         total += len(chunk)
@@ -187,8 +190,8 @@ def _chunks(stream, limit, chunk_size, cancelled=lambda: False):
         yield chunk
 
 
-def _json(stream, limit):
-    return json.loads(b"".join(_chunks(stream, limit, 65536)).decode("utf-8"))
+def _json(stream, limit, cancelled=lambda: False):
+    return json.loads(b"".join(_chunks(stream, limit, 65536, cancelled)).decode("utf-8"))
 
 
 def iter_feed(path, key="vulnerabilities", cancelled=lambda: False):
@@ -307,10 +310,21 @@ def _import_cve(con, item):
         con.executemany("INSERT INTO cpe_match VALUES (?,?,?,?,?,?,?,?,?)", rows)
 
 
+@contextmanager
+def _feed_response(req, timeout, cancelled):
+    try:
+        with net.service_response(req, timeout, cancelled) as response:
+            yield response
+    except TimeoutError as exc:
+        if cancelled():
+            raise Cancelled() from exc
+        raise
+
+
 def _download(url, dest, progress, label, cancelled, limit=None):
     limit = min(MAX_DOWNLOAD, limit) if limit is not None else MAX_DOWNLOAD
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with _feed_response(req, 120, cancelled) as r:
         length = r.headers.get("Content-Length") or "0"
         if not re.fullmatch(r"[0-9]{1,20}", length):
             raise ValueError("Niepoprawny nagłówek Content-Length")
@@ -404,8 +418,10 @@ def _import_eol(con, tmpdir, progress, cancelled, log):
         progress(f"Daty końca wsparcia ({i}/{len(EOL_SLUGS)})", i / len(EOL_SLUGS))
         try:
             req = urllib.request.Request(f"{EOL_BASE}/{slug}.json", headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                data = _json(r, MAX_EOL)
+            with _feed_response(req, 30, cancelled) as r:
+                data = _json(r, MAX_EOL, cancelled)
+        except Cancelled:
+            raise
         except Exception:  # noqa: BLE001 – brak produktu w serwisie albo błąd sieci: pomijamy
             continue
         if not isinstance(data, list) or not all(isinstance(c, dict) for c in data):

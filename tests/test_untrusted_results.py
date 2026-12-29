@@ -45,7 +45,7 @@ def test_invalid_metadata_is_unavailable(data):
 def test_lookup_does_not_read_unbounded_data(monkeypatch):
     monkeypatch.setattr(fp, "INTERNETDB_LIMIT", 15)
     stream = io.BytesIO(b'{"ports":[80]}  ' + b" " * 100)
-    monkeypatch.setattr(fp.urllib.request, "urlopen", lambda *a, **k: stream)
+    monkeypatch.setattr(fp.net, "_open_service", lambda *a, **k: stream)
     assert "_error" in fp.shodan_lookup(HOST["ip"])
     assert stream.closed
 
@@ -81,7 +81,7 @@ def test_save_two_hosts_with_local_db(tmp_path, monkeypatch, bad):
     monkeypatch.setattr(fp, "fetch", fetch)
     monkeypatch.setattr(exposure, "fetch", fetch)
     monkeypatch.setattr(exposure, "raw", lambda *a, **k: None)
-    monkeypatch.setattr(fp.urllib.request, "urlopen", lambda req, **kw: io.BytesIO(
+    monkeypatch.setattr(fp.net, "_open_service", lambda req, **kw: io.BytesIO(
         b'{"ports":[80,"x"]}' if bad and ips[0] in req.full_url else b'{"ports":[80]}'))
     params = dict(name="test", targets=ips, shodan=True, cve_source="local", min_cvss=0)
     result = {}
