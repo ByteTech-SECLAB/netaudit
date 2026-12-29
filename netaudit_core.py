@@ -184,7 +184,7 @@ def delete_scan(sid):
 
 def compare_with_previous(scan):
     prev = next((s for s in list_scans()
-                 if s.get("target_key") == scan["target_key"] and s["id"] != scan["id"]), None)
+                 if not s.get("incomplete") and s.get("target_key") == scan["target_key"] and s["id"] != scan["id"]), None)
     scan["compared_to"] = None
     scan["resolved"] = []
     if not prev:
@@ -196,7 +196,7 @@ def compare_with_previous(scan):
     for f in scan["findings"]:
         f["new"] = fkey(f) not in old
     for f in prev["findings"]:
-        if fkey(f) in cur:
+        if scan.get("incomplete") or fkey(f) in cur:
             continue
         if scan.get("params", {}).get("redact", True):
             # Starsze skany mogły przechować niezamaskowane dane także w opisie.
@@ -344,7 +344,7 @@ def build_host_index(scans):
                                                  "times": 0})
                 pe["last"], pe["svc"], pe["times"] = sc["date"], svc or pe["svc"], pe["times"] + 1
             e["visits"].append({"id": sc["id"], "date": sc["date"], "name": sc.get("name") or " ".join(sc["targets"]),
-                                "ports": ports, "findings": fs,
+                                "ports": ports, "findings": fs, "incomplete": sc.get("incomplete", False),
                                 "counts": {s_: sum(1 for f in fs if f["sev"] == s_) for s_ in na.SEV}})
     for e in idx.values():
         last = e["visits"][-1]
@@ -413,12 +413,16 @@ class ScanJob(threading.Thread):
         self.on_line, self.on_progress, self.on_done = on_line, on_progress, on_done
         self.proc = None
         self.cancelled = False
+        self.incomplete = False
         self.scope = net.ScanScope(params.get("targets", []), params.get("exclude", []))
         self.id = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         self.raw = os.path.join(RAW_DIR, self.id)
         self.logbuf = [f"NetAudit {na.VERSION} – skan rozpoczęty {dt.datetime.now():%Y-%m-%d %H:%M:%S}\n"]
         self.pn = self.no_ping()
         self.groups = []                 # [(first name, [other names on the same address], ipv6)]
+
+    def _mark_incomplete(self):
+        self.incomplete = True
 
     def _fail(self, msg):
         """Błąd lub brak wyników: log trafia na dysk, żeby dało się go później przejrzeć."""
@@ -818,6 +822,8 @@ class ScanJob(threading.Thread):
             }
             if watched:
                 scan["subdomains"] = watched
+            if self.incomplete:
+                scan["incomplete"] = True
             compare_with_previous(scan)
             self._save_log()
             save_scan(scan)
@@ -848,7 +854,8 @@ class ScanJob(threading.Thread):
         out = md.check_domains(domains, servers=servers, relay=p.get("mail_relay", False),
                                extra_selectors=p.get("dkim_selectors") or [],
                                exposed=lambda ip: na.host_exposed(ip, ctx, p.get("public", True)),
-                               cancelled=lambda: self.cancelled, log=self._log, dns_hosts=dns_hosts, scope=self.scope)
+                               cancelled=lambda: self.cancelled, log=self._log, dns_hosts=dns_hosts, scope=self.scope,
+                               on_incomplete=self._mark_incomplete)
         self._log(f"Czas etapu: {fmt_duration(time.time() - t0)}")
         if self.cancelled:
             raise JobCancelled()
@@ -980,6 +987,7 @@ def report_meta(scan, scans=None):
             "app_version": scan.get("app_version") or "przed 0.9.0",
             "trend": trend_rows(scan, scans),
             "duration": scan.get("duration"), "compared_to": scan.get("compared_to"),
+            "incomplete": scan.get("incomplete", False),
             "context": scan.get("params", {}).get("context", "auto"),
             "redact": scan.get("params", {}).get("redact", True),
             "resolved": scan.get("resolved", []), "new_subdomains": new_subdomains(scan)}
