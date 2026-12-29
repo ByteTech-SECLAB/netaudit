@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Konsola pokazuje znaki sterujące w komunikatach jako tekst i zachowuje układ podsumowania.
 - Nuclei otrzymuje wyłącznie dozwolone adresy IP. Pominięcie witryny wskazanej przez nazwę trafia do dziennika.
 - Przy włączonym maskowaniu dowody z eksportów CSV, TSV, SQL i kluczy PGP zachowują metadane bez treści pliku.
 - Maskowanie dowodów obejmuje tabele z poufnymi kolumnami, dane SQL, dyrektywy rozdzielone odstępami i klucze prywatne PGP.
