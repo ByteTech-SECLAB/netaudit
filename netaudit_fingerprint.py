@@ -208,10 +208,14 @@ class _Transport(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
         self.deadline = deadline
 
     def _open(self, req, cls, **options):
+        ip = net.web_ip.get()
+        if ip and (req.has_proxy() or req._tunnel_host):
+            # Adres wybrałoby proxy. Nie łącz się ani przez nie, ani z pominięciem ustawień użytkownika.
+            raise OSError()
+
         def connect(host, **kwargs):
             connection = cls(host, **kwargs)
-            ip = net.web_ip.get()
-            if ip and not req.has_proxy() and not req._tunnel_host:
+            if ip:
                 # Nie rozwiązuj nazwy ponownie. Host i SNI wciąż odpowiadają nazwie strony.
                 create = connection._create_connection
                 connection._create_connection = lambda addr, *a, **k: create((ip, addr[1]), *a, **k)
