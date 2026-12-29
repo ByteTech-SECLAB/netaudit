@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ### Fixed
 
+- Scans limit work per IP address and time spent on web checks. Reports flag partial coverage and retain available results after the deadline.
 - Full TLS checks have per-address, per-scan and time limits. Skipped and interrupted jobs mark results incomplete.
 - Invalid DMARC percentages no longer interrupt mail checks. NetAudit records domain failures in the log and saves the other results.
 - NetAudit disables redirects in both Nuclei profiles to keep checks on the approved IP targets.

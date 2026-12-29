@@ -372,6 +372,7 @@ class JobCancelled(Exception):
 
 TESTSSL_JOB_SECONDS = 180
 TESTSSL_STAGE_SECONDS = 900
+SCAN_WORK_SECONDS = 2 * 60 * 60
 
 
 def _stop_group(proc):
@@ -431,6 +432,7 @@ class ScanJob(threading.Thread):
         self.proc = None
         self.cancelled = False
         self.incomplete = False
+        self.deadline = None
         self.scope = net.ScanScope(params.get("targets", []), params.get("exclude", []))
         self.id = dt.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         self.raw = os.path.join(RAW_DIR, self.id)
@@ -440,6 +442,12 @@ class ScanJob(threading.Thread):
 
     def _mark_incomplete(self):
         self.incomplete = True
+
+    def _time_up(self):
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def _stop_network(self):
+        return self.cancelled or self._time_up()
 
     def _fail(self, msg):
         """Błąd lub brak wyników: log trafia na dysk, żeby dało się go później przejrzeć."""
@@ -580,12 +588,18 @@ class ScanJob(threading.Thread):
     def _scan_sites(self, hosts):
         """Other names on an already scanned address: only its web and TLS ports, asked by name."""
         for i, (first, others, v6) in enumerate(self.groups, 1):
+            if self._time_up():
+                break
             host = next((h for h in hosts.values() if h.get("target_name") == first and is_v6(h["ip"]) == v6), None)
             if host:
                 others = [name for name in others if not self.scope.excluded(host["ip"], name)]
                 if not others:
                     continue
             ports = sorted({p for p, _ in fp.endpoints(host)} | set(ext.tls_endpoints(host))) if host else []
+            if len(ports) > net.WEB_ENDPOINTS_PER_IP:
+                self._mark_incomplete()
+                self._log("Osiągnięto limit portów dla nazw pod wspólnym adresem: " + host["ip"])
+                ports = ports[:net.WEB_ENDPOINTS_PER_IP]
             if not ports:
                 self._log("Bez otwartych portów WWW i TLS, więc nie ma czego sprawdzać osobno dla nazw: "
                           + ", ".join(others))
@@ -593,8 +607,12 @@ class ScanJob(threading.Thread):
                     host["names"] = [first, *others]
                 continue
             xml = os.path.join(self.raw, f"sites{i}.xml")
-            rc = self._exec(f"Strony pod wspólnym adresem {host['ip']}: {', '.join(others)}",
-                            self._tcp_cmd(xml, v6=v6, only_ports=ports) + others)
+            try:
+                rc = self._exec(f"Strony pod wspólnym adresem {host['ip']}: {', '.join(others)}",
+                                self._tcp_cmd(xml, v6=v6, only_ports=ports) + others)
+            except subprocess.TimeoutExpired:
+                self._mark_incomplete()
+                break
             try:
                 if rc == 0:
                     na.parse_nmap_xml(xml, hosts, scope=self.scope)
@@ -612,6 +630,9 @@ class ScanJob(threading.Thread):
         """Uruchamia polecenie w pseudoterminalu – nmap wypisuje postęp (procent, czas do końca)
         tylko wtedy, gdy pisze do terminala; przez zwykły potok milczy do końca skanu."""
         t0 = time.monotonic()
+        if self.deadline is not None:
+            left = self.deadline - t0
+            timeout = left if timeout is None else min(left, timeout)
 
         def wait_interval():
             if self.cancelled:
@@ -701,6 +722,8 @@ class ScanJob(threading.Thread):
         for i, (label, cmd, parse) in enumerate(tls_jobs, 1):
             if self.cancelled:
                 raise JobCancelled()
+            if self._time_up():
+                break
             remaining = tls_end - time.monotonic()
             if remaining <= 0:
                 self._mark_incomplete()
@@ -722,12 +745,19 @@ class ScanJob(threading.Thread):
             completed_tls.add(cmd[cmd.index("--jsonfile") + 1])
             extra += results
         for i, (label, cmd, parse) in enumerate(nuclei_jobs, len(tls_jobs) + 1):
-            self._exec(f"Testy dodatkowe {i} z {total}: {label}", cmd)
+            if self._time_up():
+                break
+            try:
+                self._exec(f"Testy dodatkowe {i} z {total}: {label}", cmd)
+            except subprocess.TimeoutExpired:
+                self._mark_incomplete()
+                break
             extra += parse()
         return extra, completed_tls
 
     def run(self):
         started = dt.datetime.now()
+        self.deadline = time.monotonic() + SCAN_WORK_SECONDS
         p = self.p
         mail_only = not p["targets"] and bool(mail_domains(p))
         ctx = p.get("context", "auto")
@@ -736,16 +766,25 @@ class ScanJob(threading.Thread):
                 self._fail("Nie można potwierdzić wszystkich wykluczeń. Skan został zatrzymany.")
                 return
             phases = self.build_phases()
-            for i, (label, cmd, _) in enumerate(phases, 1):
-                rc = self._exec(f"Etap {i} z {len(phases)}: {label}", cmd)
+            finished_xml = []
+            for i, (label, cmd, xml) in enumerate(phases, 1):
+                try:
+                    rc = self._exec(f"Etap {i} z {len(phases)}: {label}", cmd)
+                except subprocess.TimeoutExpired:
+                    self._mark_incomplete()
+                    break
                 if rc != 0:
                     self._fail(f"nmap zakończył się błędem (kod {rc}). Szczegóły w logu.")
                     return
+                finished_xml.append(xml)
 
             hosts = {}
-            for _, _, xml in phases:
+            for xml in finished_xml:
                 if os.path.exists(xml):
                     na.parse_nmap_xml(xml, hosts, scope=self.scope)
+            if not hosts and self._time_up():
+                self._fail("Osiągnięto limit czasu skanu przed uzyskaniem wyników.")
+                return
             if not hosts and not mail_only:
                 hint = ("Żaden host nie odpowiedział na wykrywanie (ping, porty 80/443). Jeśli wiesz, że host działa – "
                         "zwłaszcza przy skanie z internetu – ustaw w polu „Hosty” opcję „Zawsze skanuj (pomiń ping, -Pn)”.") \
@@ -774,11 +813,12 @@ class ScanJob(threading.Thread):
 
             # --- rozpoznawanie produktów (jak atakujący) i widok Shodana
             detections, shodan = {}, {}
+            budget = net.WebBudget(self._log, self._mark_incomplete, self.deadline)
             if p.get("fingerprint", True):
                 self._ui(self.on_progress, "Rozpoznawanie produktów na stronach WWW…", None)
                 self._log("Rozpoznawanie produktów (strony WWW i nierozpoznane porty):")
                 t0 = time.time()
-                detections = fp.fingerprint_hosts(views, None, lambda: self.cancelled, log=self._log)
+                detections = fp.fingerprint_hosts(views, None, lambda: self.cancelled, log=self._log, budget=budget)
                 if self.cancelled:
                     raise JobCancelled()
                 n = sum(1 for v in detections.values() for d in v)
@@ -792,7 +832,7 @@ class ScanJob(threading.Thread):
                 exposure = exq.check_hosts(views, detections, fp.endpoints,
                                            lambda ip: p.get("public", True) and na.is_public(ip),
                                            lambda: self.cancelled, log=self._log,
-                                           mask=p.get("redact", True))
+                                           mask=p.get("redact", True), budget=budget)
                 if not p.get("redact", True):
                     self._log("  UWAGA: maskowanie haseł wyłączone – dowody w raporcie zawierają jawne hasła i klucze.")
                 self._log(f"Czas etapu: {fmt_duration(time.time() - t0)}")
@@ -800,16 +840,18 @@ class ScanJob(threading.Thread):
                     raise JobCancelled()
             if p.get("shodan"):
                 for ip in hosts:
+                    if self._time_up():
+                        break
                     if na.is_public(ip):
                         self._ui(self.on_progress, f"Shodan InternetDB: {ip}", None)
-                        shodan[ip] = fp.shodan_lookup(ip, cancelled=lambda: self.cancelled)
+                        shodan[ip] = fp.shodan_lookup(ip, cancelled=self._stop_network)
                         if self.cancelled:
                             raise JobCancelled()
 
             # --- dodatkowe narzędzia (po nmapie, bo potrzebują listy portów)
             tls_jobs = []
-            testssl = p.get("tls") == "testssl" and ext.testssl_path()
-            nuclei = p.get("nuclei", "off") != "off" and ext.nuclei_path()
+            testssl = not self._time_up() and p.get("tls") == "testssl" and ext.testssl_path()
+            nuclei = not self._time_up() and p.get("nuclei", "off") != "off" and ext.nuclei_path()
             full = {k: h for k, h in views.items() if wants_full_tests(p, h)}
             if (testssl or nuclei) and p.get("full_names") is not None:
                 self._log("Pełne testy (testssl, nuclei) tylko dla wybranych: " + (", ".join(p["full_names"]) or "–"))
@@ -830,8 +872,13 @@ class ScanJob(threading.Thread):
                 for h in full.values():
                     ext.drop_basic_tls(h, self.raw, na.NSE_TLS, completed=completed_tls)
 
-            mailf = self._mail_dns(hosts, ctx) if p.get("mail") else []
-            watched, domainf = self._watch_subdomains()
+            mailf = self._mail_dns(hosts, ctx) if p.get("mail") and not self._time_up() else []
+            watched, domainf = self._watch_subdomains() if not self._time_up() else ({}, [])
+            if self.cancelled:
+                raise JobCancelled()
+            if self._time_up():
+                self._mark_incomplete()
+                self._log("Osiągnięto limit czasu skanu. Zapisano wyniki ukończonych etapów.")
 
             self._ui(self.on_progress, "Analiza wyników…", None)
             db, db_date = None, None
@@ -932,7 +979,7 @@ class ScanJob(threading.Thread):
         out = md.check_domains(domains, servers=servers, relay=p.get("mail_relay", False),
                                extra_selectors=p.get("dkim_selectors") or [],
                                exposed=lambda ip: na.host_exposed(ip, ctx, p.get("public", True)),
-                               cancelled=lambda: self.cancelled, log=self._log, dns_hosts=dns_hosts, scope=self.scope,
+                               cancelled=self._stop_network, log=self._log, dns_hosts=dns_hosts, scope=self.scope,
                                on_incomplete=self._mark_incomplete)
         self._log(f"Czas etapu: {fmt_duration(time.time() - t0)}")
         if self.cancelled:
@@ -959,13 +1006,17 @@ class ScanJob(threading.Thread):
         except ValueError:
             own = []
         for domain in domains:
+            if self._time_up():
+                break
             self._ui(self.on_progress, f"Szukanie subdomen: {domain}", None)
             self._log(f"Szukanie subdomen: {domain}")
             t0 = time.time()
             try:
                 res = sd.discover(domain, own, sources, [], RAW_DIR, scans, servers or None,
-                                  log=lambda m: self._log("  " + m), cancelled=lambda: self.cancelled, scope=self.scope)
+                                  log=lambda m: self._log("  " + m), cancelled=self._stop_network, scope=self.scope)
             except sd.Cancelled:
+                if self._time_up() and not self.cancelled:
+                    break
                 raise JobCancelled() from None
             except ValueError as e:              # the rest of the scan is still worth saving
                 self._log(f"  Nie udało się sprawdzić subdomen: {e}")
