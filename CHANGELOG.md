@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Program pomija żądania WWW, gdy połączenie przez proxy uniemożliwia użycie sprawdzonego adresu IP.
 - Raport HTML wyświetla porty, kody odpowiedzi i rozmiary z importowanej historii jako zwykły tekst.
 - W poleceniach weryfikacyjnych adresy zawierające apostrofy i spacje pozostają pojedynczym argumentem.
 - Import profili odrzuca błędne listy parametrów przed zapisaniem zmian. Starsze profile z takimi błędami pozostają widoczne na liście w aplikacji i w terminalu.
