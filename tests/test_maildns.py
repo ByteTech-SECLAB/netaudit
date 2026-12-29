@@ -530,12 +530,30 @@ def test_dns_answers_are_not_authorization(ip):
     assert md.net.ScanScope([ip]).allows_dns(ip)
 
 
-def test_exclusions_include_subnets_names_and_ranges():
+def test_exclusions_include_subnets_names_and_ranges(monkeypatch):
+    monkeypatch.setattr(md.net.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 0, "", ("192.0.2.8", 0))])
     scope = md.net.ScanScope(["192.0.2.0/24"], ["192.0.2.10-20", "192.0.2.32/28", "a.example.com"])
     assert not scope.allows_dns("192.0.2.17")
     assert not scope.allows_dns("192.0.2.34")
     assert not scope.allows_dns("192.0.2.9", "A.example.com.")
+    assert not scope.allows_dns("192.0.2.8", "alias.example.com")
     assert scope.allows_dns("192.0.2.9")
+
+
+@pytest.mark.parametrize("exclusion", ["192.0-1.2.9", "skip.example.com"])
+def test_mail_and_zone_followups_stop_at_the_same_boundary(monkeypatch, exclusion):
+    import netaudit_subdomains as sd
+
+    ip = "192.0.2.9"
+    monkeypatch.setattr(md.net.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 0, "", (ip, 0))])
+    res = FakeRes(DOMAIN)
+    res.a = lambda host: [ip]
+    calls = []
+    transports = fakes(calls)
+    scope = transports["scope"] = md.net.ScanScope(["192.0.2.0/24"], [exclusion])
+    md.check_domains(["firma.pl"], res, relay=True, log=lambda *_: None, **transports)
+    sd.names_from_axfr("firma.pl", res, lambda *_: None, transports["axfr"], scope)
+    assert calls == []
 
 
 def test_smtp_deadline_includes_greeting(serve):

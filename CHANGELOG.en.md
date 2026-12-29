@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ### Fixed
 
+- Connection checks honour hostname aliases and multi-octet IPv4 exclusions. Incomplete exclusions block follow-up connections.
 - DNS zone import stops above 2,000 record changes and rejects $GENERATE and $INCLUDE. Plain lists accept up to 2,000 distinct names.
 - Name imports detect zone directives within one line. The GUI and CLI reject files larger than 5 MiB without using partial input.
 - Optional crt.sh data is processed one record at a time with size, field, name and time limits. An active read can be cancelled.

@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Wykluczenia weryfikowane przed połączeniami obejmują aliasy nazw oraz zakresy w wielu oktetach IPv4. Niepełne wykluczenia blokują dalsze połączenia.
 - Import stref DNS przerywa przetwarzanie po przekroczeniu 2000 operacji, wyklucza dyrektywy $GENERATE i $INCLUDE oraz ogranicza listy do 2000 różnych nazw.
 - Import list i stref DNS rozpoznaje dyrektywy w obrębie wiersza. GUI i CLI odrzucają pliki powyżej 5 MiB bez wczytywania części danych.
 - Opcjonalne dane z crt.sh są odczytywane po jednym rekordzie z ograniczeniem rozmiaru, liczby pól, nazw i czasu. Można przerwać trwający odczyt.
