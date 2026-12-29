@@ -1,11 +1,13 @@
 """Granice połączeń pochodzących z odpowiedzi serwerów i wspólny limit czasu odczytu."""
 import concurrent.futures as cf
 import contextvars
+from contextlib import contextmanager
 import ipaddress
 import re
 import socket
 import threading
 import time
+import urllib.request
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 
@@ -158,3 +160,47 @@ class Deadline:
 
     def __exit__(self, *exc):
         self.done.set()
+
+
+def _open_service(request, deadline):
+    """Lokalny opener zachowuje ustawienia proxy i weryfikację TLS biblioteki urllib."""
+    class TimedOpen:
+        def do_open(self, http_class, req, **kwargs):
+            class Connection(http_class):
+                def _tunnel(self):
+                    deadline.watch(self.sock)
+                    return super()._tunnel()
+
+                def connect(self):
+                    super().connect()
+                    # Obserwacja zaczyna się przed getresponse(), obejmuje też nagłówki.
+                    deadline.watch(self.sock)
+
+            req.timeout = deadline.remaining()
+            return super().do_open(Connection, req, **kwargs)
+
+    class HTTP(TimedOpen, urllib.request.HTTPHandler):
+        pass
+
+    class HTTPS(TimedOpen, urllib.request.HTTPSHandler):
+        pass
+
+    opener = urllib.request.build_opener(HTTP, HTTPS)
+    return opener.open(request, timeout=deadline.remaining())
+
+
+@contextmanager
+def service_response(request, timeout, cancelled, opener=None):
+    """Jeden limit na odpowiedź z usługi danych, w tym przekierowania i odczyt treści."""
+    with Deadline(timeout, cancelled) as deadline:
+        try:
+            response = (_open_service(request, deadline=deadline) if opener is None
+                        else opener(request, timeout=deadline.remaining()))
+            with response as stream:
+                deadline.remaining()
+                yield stream
+                # Po shutdown() odczyt może zwrócić częściową treść lub EOF.
+                deadline.remaining()
+        except Exception:
+            deadline.remaining()
+            raise

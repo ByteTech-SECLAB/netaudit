@@ -611,12 +611,12 @@ def _valid_internetdb(data):
     return True
 
 
-def shodan_lookup(ip, timeout=10):
+def shodan_lookup(ip, timeout=10, cancelled=lambda: False):
     try:
         req = urllib.request.Request(INTERNETDB + ip, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with net.service_response(req, timeout, cancelled) as r:
             raw = r.read(INTERNETDB_LIMIT + 1)
-            if len(raw) > INTERNETDB_LIMIT:
+            if cancelled() or len(raw) > INTERNETDB_LIMIT:
                 return {"_error": "brak danych"}
             data = json.loads(raw.decode("utf-8"))
             if not _valid_internetdb(data) or "_error" in data or "_none" in data:
@@ -624,6 +624,8 @@ def shodan_lookup(ip, timeout=10):
             return data
     except urllib.error.HTTPError as e:
         return {"_none": True} if e.code == 404 else {"_error": f"HTTP {e.code}"}
+    except TimeoutError:
+        return {"_error": "brak danych"}
     except Exception as e:  # noqa: BLE001
         return {"_error": str(e)}
 
