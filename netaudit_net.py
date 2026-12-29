@@ -1,12 +1,15 @@
 """Granice połączeń pochodzących z odpowiedzi serwerów i wspólny limit czasu odczytu."""
+from collections import Counter, defaultdict, deque
 import concurrent.futures as cf
 import contextvars
 from contextlib import contextmanager
+from functools import wraps
 import ipaddress
 import re
 import socket
 import threading
 import time
+from time import monotonic
 import urllib.request
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -165,26 +168,126 @@ web_ip = contextvars.ContextVar("web_ip", default=None)
 web_cancelled = contextvars.ContextVar("web_cancelled", default=lambda: False)
 
 
-def completed_jobs(jobs, workers, cancelled):
-    """Zwraca (indeks, Future) i pozwala przerwać oczekiwanie nawet przed pierwszą odpowiedzią."""
-    def run(ip, fn, args):
+# Terminy obejmują całą pracę na adresie, także po zmianie nazwy lub portu.
+WEB_ENDPOINTS_PER_IP = 16
+WEB_IP_SECONDS = 90
+WEB_TOTAL_SECONDS = 600
+PER_ADDRESS = 2
+web_end = contextvars.ContextVar("web_end", default=None)
+
+
+def web_timeout(timeout):
+    end = web_end.get()
+    return timeout if end is None else min(timeout, end - monotonic())
+
+
+def web_stopped():
+    return web_cancelled.get()() or web_timeout(1) <= 0
+
+
+def bounded_web(fn):
+    """Samodzielne wywołania też mają limit. Zagnieżdżenie go nie odnawia."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if web_end.get() is not None:
+            return fn(*args, **kwargs)
+        token = web_end.set(monotonic() + WEB_IP_SECONDS)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            web_end.reset(token)
+    return wrapper
+
+
+class WebBudget:
+    """Wspólny termin obu etapów WWW. Komunikaty wysyła tylko wątek skanu."""
+    def __init__(self, log=None, on_incomplete=lambda: None, deadline=None):
+        self.log = log
+        self.on_incomplete = on_incomplete
+        self.end = monotonic() + WEB_TOTAL_SECONDS
+        if deadline is not None:
+            self.end = min(self.end, deadline)
+        self.reported = set()
+
+    def skipped(self, message):
+        if message not in self.reported:
+            self.reported.add(message)
+            self.on_incomplete()
+            if self.log:
+                self.log(message)
+
+    def expired(self):
+        if monotonic() < self.end:
+            return False
+        self.skipped("Osiągnięto łączny limit czasu testów WWW.")
+        return True
+
+    def endpoints(self, hosts, endpoints_fn, cancelled):
+        counts = Counter()
+        for key, host in hosts.items():
+            if cancelled() or self.expired():
+                return
+            ip = host["ip"]
+            for port, urls in endpoints_fn(host):
+                if cancelled() or self.expired():
+                    return
+                if counts[ip] >= WEB_ENDPOINTS_PER_IP:
+                    self.skipped("Osiągnięto limit liczby testowanych stron WWW dla adresu: " + ip)
+                    break
+                counts[ip] += 1
+                yield key, port, urls
+
+
+def completed_jobs(jobs, workers, cancelled, budget):
+    """Do dwóch zadań na IP, najwyżej workers aktywnych Future. Adresy obsługujemy na zmianę."""
+    def run(ip, end, fn, args):
         web_ip.set(ip)
+        web_end.set(end)
         web_cancelled.set(cancelled)
-        return [] if cancelled() else fn(*args)
+        return [] if web_stopped() else fn(*args)
+
+    queues = defaultdict(deque)
+    for i, (ip, fn, args) in enumerate(jobs):
+        queues[ip].append((i, fn, args))
+    ready = deque(queues)
+    pending, ends, active = {}, {}, Counter()
+
+    def expired(ip):
+        if monotonic() < ends[ip]:
+            return False
+        queues[ip].clear()
+        if not budget.expired():
+            budget.skipped("Osiągnięto limit czasu testów WWW dla adresu: " + ip)
+        return True
 
     pool = cf.ThreadPoolExecutor(max_workers=workers)
     try:
-        pending = {}
-        for i, job in enumerate(jobs):
-            if cancelled():
+        while ready or pending:
+            if cancelled() or budget.expired():
                 return
-            pending[pool.submit(run, *job)] = i
-        while pending and not cancelled():
+            while ready and len(pending) < workers:
+                if cancelled() or budget.expired():
+                    return
+                ip = ready.popleft()
+                end = ends.setdefault(ip, min(budget.end, monotonic() + WEB_IP_SECONDS))
+                if expired(ip) or not queues[ip]:
+                    continue
+                i, fn, args = queues[ip].popleft()
+                pending[pool.submit(run, ip, end, fn, args)] = (i, ip)
+                active[ip] += 1
+                if active[ip] < PER_ADDRESS and queues[ip]:
+                    ready.append(ip)
+            if not pending:
+                break
             done, _ = cf.wait(pending, timeout=.05, return_when=cf.FIRST_COMPLETED)
             for future in done:
                 if cancelled():
                     return
-                yield pending.pop(future), future
+                i, ip = pending.pop(future)
+                if not expired(ip) and active[ip] == PER_ADDRESS and queues[ip]:
+                    ready.append(ip)
+                active[ip] -= 1
+                yield i, future
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 

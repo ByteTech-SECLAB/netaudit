@@ -71,6 +71,13 @@ Oba profile Nuclei wymagają wskazania adresu IP i wyłączają wszystkie przeki
 Pełne testy TLS z testssl.sh mają limit 8 na adres IP łącznie dla wszystkich nazw i 64 na skan.
 Limit czasu wynosi 3 minuty na test i 15 minut na cały etap TLS. Po pominięciu testów lub wyczerpaniu czasu
 raport jest oznaczony jako niepełny, a szczegóły trafiają do dziennika.
+
+Rozpoznawanie produktów i sprawdzanie plików WWW mają po 16 punktów końcowych i 90 sekund
+na adres IP łącznie dla wszystkich nazw. Oba etapy razem mają 10 minut. Dla dodatkowych nazw
+pod wspólnym adresem program sprawdza do 16 portów. Zbieranie danych, także przez narzędzia
+zewnętrzne, ma limit dwóch godzin. Zamykanie procesów, analiza lokalna i zapis raportu mogą
+potrwać dłużej. Dziennik wskazuje pominięcia. Niepełny skan nie zamyka wcześniejszych znalezisk
+i nie służy jako podstawa kolejnego porównania.
 Dla adresów niepublicznych z rekordów MX i NS testy SMTP, transferu strefy i rekursji DNS wymagają jawnego wskazania adresu IP lub sieci w celach skanu. Wykluczenia mają pierwszeństwo.
 Sama nazwa domeny ani lista `--own` nie upoważniają do połączeń z siecią wewnętrzną. Polecenie `subdomains` pomija niepubliczne serwery przy transferze strefy.
 

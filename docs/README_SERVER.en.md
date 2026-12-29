@@ -71,6 +71,12 @@ Both Nuclei profiles require IP targets and disable all HTTP redirects, includin
 Full TLS checks with testssl.sh are limited to 8 per IP address across all names and 64 per scan.
 The time limits are 3 minutes per check and 15 minutes for the TLS stage. If work is skipped or times out,
 the report is marked incomplete and the log identifies the affected checks.
+
+Web product detection and file checks each have a limit of 16 endpoints and 90 seconds per IP
+across all names. The two stages share 10 minutes. Additional names on a shared IP use at most
+16 ports. The scan has a two-hour budget for data collection, including external tools.
+Cleanup, local analysis and writing reports can take additional time. Check the log for omissions.
+An incomplete scan cannot close earlier findings or serve as a comparison baseline.
 For non-public MX and NS destinations, SMTP, zone transfer and DNS recursion checks require an explicit IP address or network in the scan targets. Exclusions take priority.
 A domain name or the `--own` list alone does not authorize connections to internal networks. The standalone `subdomains` command skips non-public name servers for zone transfers.
 

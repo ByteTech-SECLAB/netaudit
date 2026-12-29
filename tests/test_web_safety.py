@@ -159,6 +159,34 @@ def test_cancel_before_first_response(web_server, module, transport):
         release.set()
 
 
+@pytest.mark.parametrize("module", ["fingerprint", "exposure"])
+def test_address_deadline_ends_active_read(web_server, module, transport, monkeypatch):
+    import time
+    import netaudit_net as net
+
+    release = threading.Event()
+    monkeypatch.setattr(net, "WEB_IP_SECONDS", 0.4)
+    base, seen = web_server({"/": lambda handler: release.wait(4)}, transport)
+    hosts = {"one": {"ip": "127.0.0.1", "ports": []}}
+    partial, log = [], []
+    budget = net.WebBudget(log.append, lambda: partial.append(True))
+
+    def endpoints(host):
+        return [(80, [base]), (8080, [base + "/next"])]
+
+    start = time.monotonic()
+    try:
+        if module == "fingerprint":
+            fp.fingerprint_hosts(hosts, endpoints, workers=1, budget=budget)
+        else:
+            ex.check_hosts(hosts, {}, endpoints, lambda ip: False, workers=1, budget=budget)
+        assert time.monotonic() - start < 2
+        assert seen == ["/"] and partial == [True]
+        assert len(log) == 1 and log[0].endswith("127.0.0.1")
+    finally:
+        release.set()
+
+
 def test_script_scope(web_server, tmp_path):
     other, outside = web_server({"/": (200, {}, b"<title>Other</title>")})
     fn = tmp_path / "example.js"

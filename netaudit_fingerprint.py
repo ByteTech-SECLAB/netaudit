@@ -16,7 +16,6 @@ import http.client
 import json
 import re
 import ssl
-import threading
 import urllib.error
 import urllib.request
 
@@ -239,7 +238,7 @@ def read_http(url, timeout, limit, follow=False):
     if not net.origin(url) or limit < 0:
         return None
     try:
-        with net.Deadline(timeout, net.web_cancelled.get()) as deadline:
+        with net.Deadline(net.web_timeout(timeout), net.web_cancelled.get()) as deadline:
             opener = urllib.request.build_opener(_Transport(deadline), _Response())
             for _ in range(6):
                 req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
@@ -308,7 +307,7 @@ def _version(rule, resp, base_url):
         m = re.search(rx, _field(resp, field) or "", I)
         if m:
             return _transform(rule, m.group(1))
-    if rule.get("probe"):
+    if rule.get("probe") and not net.web_stopped():
         path, rx = rule["probe"]
         r = fetch(base_url.rstrip("/") + path)
         if r:
@@ -334,10 +333,9 @@ NON_HTTP = {"ssh", "ftp", "smtp", "submission", "domain", "mysql", "ms-sql-s", "
 
 def endpoints(host):
     """Adresy do sprawdzenia: strony WWW rozpoznane przez nmapa oraz porty, których nmap nie rozpoznał
-    (atakujący i tak spróbuje tam HTTP/HTTPS). Zwraca [(port, [url, url_zapasowy…])]."""
+    (atakujący i tak spróbuje tam HTTP/HTTPS). Zwraca pary (port, [url, url_zapasowy…])."""
     name = host.get("target_name") or host["ip"]
     hp = f"[{name}]" if ":" in name else name
-    out = []
     for p in host["ports"]:
         if p["proto"] != "tcp":
             continue
@@ -353,16 +351,18 @@ def endpoints(host):
             urls = [f"http://{hp}:{p['port']}", f"https://{hp}:{p['port']}"]
         else:
             urls = [f"https://{hp}:{p['port']}", f"http://{hp}:{p['port']}"]
-        out.append((p["port"], urls))
-    return out
+        yield p["port"], urls
 
 
+@net.bounded_web
 def fingerprint_url(url, diag=None):
     """Zwraca listę wykryć dla jednego adresu WWW (url może być listą alternatyw).
     diag – opcjonalna lista, do której trafia opis tego, co zobaczył skaner."""
     urls = url if isinstance(url, list) else [url]
     resp = None
     for u in urls:
+        if net.web_stopped():
+            return []
         resp = fetch(u)
         if resp:
             url = u
@@ -373,6 +373,8 @@ def fingerprint_url(url, diag=None):
         return []
     found = []
     for rule in RULES:
+        if net.web_stopped():
+            break
         r = resp
         if rule.get("discover"):
             field, rx, path = rule["discover"]
@@ -384,6 +386,8 @@ def fingerprint_url(url, diag=None):
     # strona główna nic nie zdradziła – sprawdź charakterystyczne API (np. Synology DSM)
     if not found:
         for rule in RULES:
+            if net.web_stopped():
+                break
             if rule.get("probe_detect"):
                 path, rx = rule["probe_detect"]
                 r = fetch(url.rstrip("/") + path)
@@ -427,27 +431,15 @@ def from_nmap(host):
     return out
 
 
-PER_ADDRESS = 2          # sites tested at once on one address (many names may share one reverse proxy)
-
-
-def fingerprint_hosts(hosts, endpoints_fn=None, cancelled=lambda: False, workers=12, log=None):
+def fingerprint_hosts(hosts, endpoints_fn=None, cancelled=lambda: False, workers=12, log=None, budget=None):
     """hosts: słownik z parse_nmap_xml albo web_views. Zwraca {klucz: [wykrycia]}."""
-    jobs = []
-    for key, h in hosts.items():
-        for port, url in (endpoints_fn or endpoints)(h):
-            jobs.append((key, f"{port}/tcp", url))
+    budget = budget or net.WebBudget(log)
+    jobs = [(key, f"{port}/tcp", url)
+            for key, port, url in budget.endpoints(hosts, endpoints_fn or endpoints, cancelled)]
     res = {key: [] if h.get("site_of") else from_nmap(h) for key, h in hosts.items()}
-    limit = {h["ip"]: threading.Semaphore(PER_ADDRESS) for h in hosts.values()}
-
-    def visit(key, url, diag):
-        with limit[hosts[key]["ip"]]:
-            return [] if cancelled() else fingerprint_url(url, diag)
-
-    if not jobs:
-        return res
     diags = [[] for _ in jobs]
-    tasks = [(hosts[key]["ip"], visit, (key, url, diags[i])) for i, (key, pid, url) in enumerate(jobs)]
-    for i, fut in net.completed_jobs(tasks, workers, cancelled):
+    tasks = [(hosts[key]["ip"], fingerprint_url, (url, diags[i])) for i, (key, pid, url) in enumerate(jobs)]
+    for i, fut in net.completed_jobs(tasks, workers, cancelled, budget):
         ip, pid, _ = jobs[i]
         try:
             for d in fut.result():
