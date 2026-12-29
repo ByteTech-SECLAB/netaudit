@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ### Fixed
 
+- Full TLS checks have per-address, per-scan and time limits. Skipped and interrupted jobs mark results incomplete.
 - Invalid DMARC percentages no longer interrupt mail checks. NetAudit records domain failures in the log and saves the other results.
 - NetAudit disables redirects in both Nuclei profiles to keep checks on the approved IP targets.
 - Hostname exclusions also apply to IPv6. Excluded host and site records are omitted before analysis and history storage.
