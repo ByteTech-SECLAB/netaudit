@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ### Fixed
 
+- Masked evidence retains metadata without the contents of CSV, TSV, SQL and PGP exports.
 - Evidence masking covers tables with private columns, SQL data, space-delimited settings and PGP private keys.
 - NetAudit skips web requests when a proxy route cannot preserve the checked IP address.
 - HTML reports display ports, response codes and sizes from imported history as plain text.
