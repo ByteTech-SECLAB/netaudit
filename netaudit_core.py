@@ -726,7 +726,7 @@ class ScanJob(threading.Thread):
             if nuclei:
                 extra_jobs += ext.plan_nuclei(full, self.raw, nuclei, p["nuclei"],
                                               p.get("nuclei_sev", "low"), p.get("nuclei_login", False),
-                                              mask=p.get("redact", True))
+                                              mask=p.get("redact", True), scope=self.scope, log=self._log)
             extra = []
             for i, (label, cmd, parse) in enumerate(extra_jobs, 1):
                 self._exec(f"Testy dodatkowe {i} z {len(extra_jobs)}: {label}", cmd)
