@@ -733,6 +733,7 @@
 "Publicznie dostępne panele to główny cel zgadywania haseł i ataków na znane luki.": "Publicly reachable panels are the main target for password guessing and attacks on known vulnerabilities.",
 "Publiczny rejestr wystawionych certyfikatów. Serwis crt.sh zobaczy nazwę domeny i Twój adres IP.": "A public register of issued certificates. The crt.sh service will see the domain name and your IP address.",
 "Pytam crt.sh o certyfikaty domeny…": "Asking crt.sh for the domain's certificates…",
+"Pominięto dane z crt.sh z powodu błędu formatu lub przekroczenia limitu.": "Skipped crt.sh data because the format was invalid or a limit was exceeded.",
 "RDP jest jednym z najczęstszych wektorów wejścia ransomware (zgadywanie haseł, podatności).": "RDP is one of the most common ransomware entry points (password guessing, vulnerabilities).",
 "RDP – upewnij się, że jest NLA i dostęp tylko z wybranych podsieci": "RDP – make sure NLA is on and access is limited to selected subnets",
 "Raport HTML hosta…": "Host HTML report…",
