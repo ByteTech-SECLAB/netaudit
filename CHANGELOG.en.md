@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ### Fixed
 
+- Masked reports omit snippets containing server directives, PHP connection calls or YAML block values. The location and response metadata remain available.
 - Scans limit work per IP address and time spent on web checks. Reports flag partial coverage and retain available results after the deadline.
 - Full TLS checks have per-address, per-scan and time limits. Skipped and interrupted jobs mark results incomplete.
 - Invalid DMARC percentages no longer interrupt mail checks. NetAudit records domain failures in the log and saves the other results.

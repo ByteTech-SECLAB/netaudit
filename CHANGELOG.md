@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Maskowanie pomija treść dowodów zawierających dyrektywy serwera, wywołania połączeń PHP i wielowierszowe wartości YAML. Raport zachowuje adres i metadane odpowiedzi.
 - Skan ogranicza pracę na jednym adresie IP i czas testów WWW. Po wyczerpaniu czasu zapisuje dostępne wyniki z ostrzeżeniem o niepełnym skanie.
 - Pełne testy TLS mają limity liczby zadań i czasu. Pominięte lub przerwane testy oznaczają niepełny skan.
 - Nieprawidłowy procent w rekordzie DMARC nie przerywa sprawdzania domen. Program zapisuje wyniki dla pozostałych domen i odnotowuje błędy w dzienniku.
