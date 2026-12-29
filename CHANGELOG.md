@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Maskowanie dowodów obejmuje tabele z poufnymi kolumnami, dane SQL, dyrektywy rozdzielone odstępami i klucze prywatne PGP.
 - Program pomija żądania WWW, gdy połączenie przez proxy uniemożliwia użycie sprawdzonego adresu IP.
 - Raport HTML wyświetla porty, kody odpowiedzi i rozmiary z importowanej historii jako zwykły tekst.
 - W poleceniach weryfikacyjnych adresy zawierające apostrofy i spacje pozostają pojedynczym argumentem.

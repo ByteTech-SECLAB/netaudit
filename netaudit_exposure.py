@@ -43,7 +43,24 @@ _PUBLIC_SETTINGS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_USERNAME", "DB_NAME", "
                     "HOST", "HOSTNAME", "PORT", "USER", "USERNAME"}
 _VALUE = re.compile(r""""(?:[^"\\]|\\.)*(?:"|\\?\Z)|'(?:[^'\\]|\\.)*(?:'|\\?\Z)|[^'"\r\n][^\r\n]*""", re.S)
 _SCALAR = re.compile(r"""[^\r\n,}]+(?=,\s*["'][\w-]{1,128}["']\s*:|})""")
-_PEM = re.compile(r"(-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY-----).*?(?=-----END [A-Z0-9 ]{0,48}PRIVATE KEY-----|\Z)", re.S)
+_PEM = re.compile(r"(-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY(?: BLOCK)?-----).*?"
+                  r"(?=-----END [A-Z0-9 ]{0,48}PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
+_SQL_DATA = re.compile(r"\b(?:(?:INSERT|REPLACE)\s+(?:IGNORE\s+)?INTO|COPY\s+\S+|"
+                       r"(?:CREATE|ALTER)\s+(?:USER|ROLE)|IDENTIFIED\s+BY)\b", re.I)
+_DIRECTIVE = re.compile(r"^([ \t]*[\w.-]+)[ \t]+(?![ \t:=])[^\r\n]+", re.M)
+
+
+def _private_table(text):
+    # Wiersze CSV mogą zawierać cytowane przecinki i nowe linie. Ukryj całą tabelę.
+    for line in text.splitlines():
+        line = line.lstrip("\ufeff \t")
+        if not line or line.startswith("#"):
+            continue
+        columns = re.split("[,;\t]", line)
+        if len(columns) > 1 and any(_SENSITIVE.search(c) for c in columns):
+            return all(re.fullmatch(r"[\w .-]{0,128}", c.strip(" \t\"'")) for c in columns)
+        return False
+    return False
 
 
 def _assignments(text):
@@ -102,6 +119,9 @@ def redact(text, mask=True):
     """Maskowanie włączone domyślnie. Wyłączenie to świadomy wybór użytkownika."""
     if not mask:
         return text
+    if _SQL_DATA.search(text) or _private_table(text):
+        return MASK
+    text = _DIRECTIVE.sub(lambda m: m[1] + " " + MASK if _SENSITIVE.search(m[1]) else m[0], text)
     text = _PEM.sub(r"\1 •••••• ", text)
     text = re.sub(r"(://)[^/?#\s]+@", r"\1••••••@", text)
     text = re.sub(r"^([ \t]*[^:\s<>{}]+):(?:\$apr1\$|\$2[aby]\$|\{SHA\})?[./0-9A-Za-z$+=]{8,}[ \t]*\r?$",
