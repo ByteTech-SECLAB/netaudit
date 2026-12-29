@@ -114,7 +114,8 @@ def test_mail_job_saves_other_domains_after_invalid_data(tmp_path, monkeypatch, 
     scan = core.load_scan(result["scan"]["id"])
     assert {f["ip"] for f in scan["findings"]} == {"first.example.com", "last.example.com"}
     assert "private diagnostic" not in "".join(log)
-    assert any("broken.example.com" in line and "skipping" in i18n.T(line) for line in log)
+    expected = "[mail/DNS] broken.example.com: error processing domain (ValueError) – skipping the domain"
+    assert [i18n.T(line).strip() for line in log].count(expected) == 1
     assert scan["incomplete"] is True
     monkeypatch.setitem(srv.CFG, "langs", ["en", "pl"])
     _, paths, _, summary = srv.write_reports(scan, [scan], dest=str(tmp_path / "out"))
