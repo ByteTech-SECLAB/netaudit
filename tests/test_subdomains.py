@@ -289,6 +289,15 @@ def cli(monkeypatch, tmp_path, resolver):
     return run
 
 
+def test_cli_rejects_large_import_before_discovery(cli, tmp_path, monkeypatch):
+    monkeypatch.setattr(sd, "MAX_IMPORT_BYTES", 8)
+    monkeypatch.setattr(sd, "discover", lambda *a, **k: pytest.fail("unexpected discovery"))
+    path = tmp_path / "list.txt"
+    path.write_bytes(b"www\nmail\n")
+    with pytest.raises(SystemExit, match="5 MiB"):
+        cli("subdomains", D, "--import", str(path))
+
+
 def test_cli_lists_names_and_remembers_addresses(cli, capsys, tmp_path):
     i18n.set_lang("pl")
     assert cli("subdomains", D, "--own", "203.0.113.0/28") == 0

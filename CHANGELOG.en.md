@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ### Fixed
 
+- Name imports detect zone directives within one line. The GUI and CLI reject files larger than 5 MiB without using partial input.
 - Optional crt.sh data is processed one record at a time with size, field, name and time limits. An active read can be cancelled.
 - Feed, end-of-life and InternetDB requests have a per-request deadline covering headers and body. Active reads can be cancelled.
 - Import skips malformed CPE fields. Version comparisons also enforce length limits for existing databases.
