@@ -67,6 +67,7 @@ IDs accept 1 to 200 ASCII letters, digits, hyphens and underscores. NetAudit che
 - `-v`: full nmap log on screen.
 
 Built-in web checks reject redirects and scripts that change the scheme, host or port.
+Both Nuclei profiles require IP targets and disable all HTTP redirects, including redirects on the same host.
 For non-public MX and NS destinations, SMTP, zone transfer and DNS recursion checks require an explicit IP address or network in the scan targets. Exclusions take priority.
 A domain name or the `--own` list alone does not authorize connections to internal networks. The standalone `subdomains` command skips non-public name servers for zone transfers.
 
