@@ -176,6 +176,25 @@ def test_private_reports_and_no_retained_secrets(data):
     assert "DB_PASSWORD" in Path(paths[0]).read_text()
 
 
+def test_masked_configuration_is_absent_from_history_and_both_report_languages(data):
+    bodies = ["SetEnv APP_TOKEN private-example", "php_value mysql.default_password private-example",
+              "<?php mysqli_connect('db', 'user', 'private-example');",
+              "database:\n  password: |-\n    private-example\n    second-line"]
+    evidence = [exposure.evidence("https://example.com/config", dict(status=200, data=body.encode(),
+                                                                    body=body, ctype="text/plain"))
+                for body in bodies]
+    f = dict(ip=SCAN["targets"][0], hostname="example.com", port="443/tcp", title="test", sev="INFO", detail="",
+             evidence=evidence)
+    scan = dict(SCAN, findings=[f])
+    core.save_scan(scan)
+    base, paths, _, summary = srv.write_reports(scan, [scan])
+    assert len(paths) == 2
+    for p in (data / "scans" / "test-1.json", Path(base) / "scan.json", Path(summary), *map(Path, paths)):
+        text = p.read_text()
+        assert "private-example" not in text and "second-line" not in text
+    assert all(exposure.MASK in Path(p).read_text() for p in paths)
+
+
 @pytest.mark.parametrize("old_mask", [False, True])
 def test_masked_comparison_does_not_copy_old_evidence(data, old_mask):
     f = dict(ip=SCAN["targets"][0], hostname="example.com", port="443/tcp", title="Example", sev="INFO",

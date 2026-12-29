@@ -47,6 +47,10 @@ _PEM = re.compile(r"(-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY(?: BLOCK)?-----).*?"
 _SQL_DATA = re.compile(r"\b(?:(?:INSERT|REPLACE)\s+(?:IGNORE\s+)?INTO|COPY\s+\S+|"
                        r"(?:CREATE|ALTER)\s+(?:USER|ROLE)|IDENTIFIED\s+BY)\b", re.I)
 _DIRECTIVE = re.compile(r"^([ \t]*[\w.-]+)[ \t]+(?![ \t:=])[^\r\n]+", re.M)
+_SERVER_SETTING = re.compile(r"^[ \t\ufeff]*(?:SetEnv|php_(?:admin_)?value)\b", re.I | re.M)
+_DB_CALL = re.compile(r"\b(?:PDO|mysqli|real_connect|(?:mysqli?|pg|odbc|oci|sqlsrv)_(?:p?connect|real_connect|"
+                      r"new_connect))\b\s*(?:\(|::)", re.I)
+_BLOCK_VALUE = re.compile(r"(?:^[ \t]*|[:-][ \t]+)(?:[!&][^ \t\r\n]+[ \t]+){0,2}[|>][-+1-9]{0,2}(?=[ \t\r\n]|\Z)", re.M)
 
 
 def _private_table(text):
@@ -118,7 +122,10 @@ def redact(text, mask=True):
     """Maskowanie włączone domyślnie. Wyłączenie to świadomy wybór użytkownika."""
     if not mask:
         return text
-    if _SQL_DATA.search(text) or _private_table(text):
+    # Argumenty pozycyjne i wartości wielowierszowe mogą się urywać w dowolnym miejscu.
+    # Zachowaj metadane odpowiedzi bez prób odgadywania granic pola w takim fragmencie.
+    if (_SERVER_SETTING.search(text) or _DB_CALL.search(text) or _BLOCK_VALUE.search(text)
+            or _SQL_DATA.search(text) or _private_table(text)):
         return MASK
     text = _DIRECTIVE.sub(lambda m: m[1] + " " + MASK if _SENSITIVE.search(m[1]) else m[0], text)
     text = _PEM.sub(r"\1 •••••• ", text)
