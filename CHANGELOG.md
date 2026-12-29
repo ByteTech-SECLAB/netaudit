@@ -17,6 +17,7 @@ Format pliku: [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), numeracj
 
 ### Naprawiono
 
+- Raport HTML wyświetla porty, kody odpowiedzi i rozmiary z importowanej historii jako zwykły tekst.
 - W poleceniach weryfikacyjnych adresy zawierające apostrofy i spacje pozostają pojedynczym argumentem.
 - Import profili odrzuca błędne listy parametrów przed zapisaniem zmian. Starsze profile z takimi błędami pozostają widoczne na liście w aplikacji i w terminalu.
 - Wolne odpowiedzi HTTP i SMTP mają łączny limit czasu. Analiza dużych lub uszkodzonych stron, skryptów i list katalogów ma ograniczenia rozmiaru i liczby elementów.

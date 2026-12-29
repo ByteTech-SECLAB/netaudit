@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ### Fixed
 
+- HTML reports display ports, response codes and sizes from imported history as plain text.
 - Verification commands keep URLs containing apostrophes and spaces in a single argument.
 - Profile import rejects malformed parameter lists before saving changes. The desktop app and CLI still list older profiles with invalid lists and flag them as invalid.
 - HTTP and SMTP responses have a total time limit. Page, script and directory listing parsers limit input and item counts.
