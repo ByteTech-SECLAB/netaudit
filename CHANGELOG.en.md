@@ -8,6 +8,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning:
 
 ## [Unreleased]
 
+### Security
+
+- The built-in page reader follows up to five redirects within the original scheme, host and port.
+
 ## [0.27.1] - 2026-12-24
 
 **Clearer name of the new subdomains option.**
